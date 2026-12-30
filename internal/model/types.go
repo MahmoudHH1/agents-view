@@ -258,6 +258,7 @@ type FleetSnapshot struct {
 	Timestamp        time.Time         `json:"timestamp"`
 	ServerStart      time.Time         `json:"server_start"`
 	DemoMode         bool              `json:"demo_mode"`
+	ReadOnly         bool              `json:"read_only,omitempty"`
 	HostName         string            `json:"hostname"`
 	Stats            FleetStats        `json:"stats"`
 	Conflicts        []FileConflict    `json:"conflicts,omitempty"`

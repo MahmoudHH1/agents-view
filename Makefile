@@ -1,6 +1,6 @@
 BINARY := agents-view
 PKG := ./cmd/agents-view
-VERSION ?= 1.0.0
+VERSION ?= 2.0.0
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
 .PHONY: build run demo test vet clean release

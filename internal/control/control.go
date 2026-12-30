@@ -15,7 +15,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 	"unicode"
 )
@@ -457,7 +456,7 @@ func StopAgentProcess(pid int) ActionResult {
 		}
 	}
 
-	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+	if err := signalTerminatePID(pid); err != nil {
 		return ActionResult{
 			OK:      false,
 			Method:  "sigterm",
@@ -517,7 +516,7 @@ func startDetached(name string, args ...string) error {
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	detachCmd(cmd)
 	if err := cmd.Start(); err != nil {
 		return err
 	}

@@ -1,7 +1,7 @@
 class AgentsView < Formula
   desc "Local, zero-config 3D architectural studio and 100-agent mission control for coding agents"
   homepage "https://github.com/mahmoud/agents-view"
-  url "https://github.com/mahmoud/agents-view/archive/refs/tags/v1.0.0.tar.gz"
+  url "https://github.com/mahmoud/agents-view/archive/refs/tags/v2.0.0.tar.gz"
   license "MIT"
 
   depends_on "go" => :build

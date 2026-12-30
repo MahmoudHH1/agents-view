@@ -38,6 +38,7 @@
               <span id="connectionDot" class="live-dot" aria-hidden="true"></span>
               <span id="connectionLabel" class="cap-live-word">LIVE</span>
             </span>
+            <span id="readOnlyBadge" class="cap-ro-badge hidden" title="Shared read-only observatory — mutating actions disabled">READ-ONLY</span>
             <span class="cap-dot" aria-hidden="true">·</span>
             <div class="cap-metrics">
               <span class="cap-stat"><strong id="kpiActive">0</strong> ACTIVE</span>
@@ -239,6 +240,9 @@
                   <button id="spawnAgentBtn" type="button" class="pop-btn pop-btn-accent pop-span-2" title="Spawn a coding agent in an isolated git worktree (Shift+N)">
                     <span>+ Spawn Agent</span><kbd>⇧N</kbd>
                   </button>
+                  <button id="playbooksBtn" type="button" class="pop-btn pop-span-2" title="Launch parallel review squads or multi-stage agent DAG pipelines (P)">
+                    <span>Playbooks</span><kbd>P</kbd>
+                  </button>
                   <button id="hideIdleSubsBtn" type="button" class="pop-btn pop-span-2" aria-pressed="false" title="Hide idle subagents from stage &amp; roster (H)">
                     <span>Hide Idle Subs</span><kbd>H</kbd>
                   </button>
@@ -290,6 +294,7 @@
               <div class="sc-title">Controls &amp; Shortcuts</div>
               <div class="sc-row"><span>Quick Jump / Commands</span><kbd>⌘K / /</kbd></div>
               <div class="sc-row"><span>Spawn Parallel Agent</span><kbd>Shift+N</kbd></div>
+              <div class="sc-row"><span>Swarm Playbooks</span><kbd>P</kbd></div>
               <div class="sc-row"><span>Fleet Matrix / 3D Studio</span><kbd>Tab / G</kbd></div>
               <div class="sc-row"><span>Toggle Inspector</span><kbd>I</kbd></div>
               <div class="sc-row"><span>Studio / Campus Backdrop</span><kbd>B</kbd></div>
@@ -376,6 +381,7 @@
               </div>
               <div class="fleet-actions fleet-header-actions">
                 <button id="fleetSpawnBtn" type="button" class="btn btn-primary" title="Spawn parallel coding agent in isolated git worktree (Shift+N)">+ Spawn</button>
+                <button id="fleetPlaybooksBtn" type="button" class="btn btn-ghost" title="Open Swarm Playbooks — parallel squads &amp; DAG pipelines (P)">Playbooks</button>
                 <button id="fleetDemo9Btn" type="button" class="fleet-action-btn">Demo 9</button>
                 <button id="fleetDemo100Btn" type="button" class="fleet-action-btn fleet-action-accent">Swarm 100</button>
                 <button id="fleetBack3DBtn" type="button" class="fleet-action-btn fleet-action-primary">3D Studio</button>
@@ -567,6 +573,9 @@
         <button id="otabBtn-ingest" type="button" class="modal-tab ops-tab" role="tab" aria-selected="false" aria-controls="otab-ingest" tabindex="-1" data-otab="ingest">
           OTLP &amp; Relay
         </button>
+        <button id="otabBtn-automation" type="button" class="modal-tab ops-tab" role="tab" aria-selected="false" aria-controls="otab-automation" tabindex="-1" data-otab="automation">
+          Automation <span id="opsAutoCount" class="tab-badge">0</span>
+        </button>
       </div>
 
       <div class="modal-body ops-modal-body">
@@ -632,6 +641,50 @@
             <pre id="relaySnippet" class="code-block"></pre>
           </div>
         </div>
+
+        <div id="otab-automation" class="otab-pane" role="tabpanel" aria-labelledby="otabBtn-automation">
+          <div class="section-label">Automation Rules</div>
+          <div id="autoRulesList" class="auto-rules-list"></div>
+
+          <div class="section-label ops-section-gap">Add Rule</div>
+          <div class="auto-rule-form">
+            <label class="guardrail-field" for="autoRuleName">
+              <span class="guardrail-label">Rule Name</span>
+              <input id="autoRuleName" type="text" placeholder="e.g. Slack alert on error" autocomplete="off" />
+            </label>
+            <label class="guardrail-field" for="autoRuleTrigger">
+              <span class="guardrail-label">Trigger Event</span>
+              <select id="autoRuleTrigger">
+                <option value="on_error">On Error</option>
+                <option value="on_stuck_loop">On Stuck Loop</option>
+                <option value="on_waiting">On Waiting</option>
+                <option value="on_budget">On Budget Cap</option>
+                <option value="on_complete">On Complete</option>
+                <option value="on_conflict">On File Conflict</option>
+              </select>
+            </label>
+            <label class="guardrail-field" for="autoRuleAction">
+              <span class="guardrail-label">Action Type</span>
+              <select id="autoRuleAction">
+                <option value="webhook">Webhook (POST)</option>
+                <option value="command">Shell Command</option>
+                <option value="notify">OS / UI Notify</option>
+              </select>
+            </label>
+            <label class="guardrail-field" for="autoRuleTarget">
+              <span class="guardrail-label">Webhook URL / Command</span>
+              <input id="autoRuleTarget" type="text" placeholder="https://hooks.example.com/... or shell command" autocomplete="off" />
+            </label>
+          </div>
+
+          <div class="guardrail-actions">
+            <button id="autoRuleAddBtn" type="button" class="btn btn-primary">Add Rule</button>
+            <span id="autoRuleStatus" class="test-result" aria-live="polite"></span>
+          </div>
+
+          <div class="section-label ops-section-gap">Recent Automation Events</div>
+          <div id="autoEventsList" class="auto-events-list"></div>
+        </div>
       </div>
     </div>
   </div>
@@ -684,6 +737,10 @@
             <input id="spawnWorktree" type="checkbox" checked />
             <span>Isolate in a fresh git worktree (prevents file conflicts)</span>
           </label>
+          <label class="guardrail-check spawn-worktree-check spawn-span-2" for="spawnUsePTY">
+            <input id="spawnUsePTY" type="checkbox" checked />
+            <span>Allocate POSIX PTY (full ANSI terminal colors)</span>
+          </label>
         </div>
 
         <div class="spawn-actions">
@@ -691,6 +748,56 @@
           <span id="spawnResult" class="test-result" aria-live="polite"></span>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Swarm Playbooks Modal (Parallel Squads & Sequential DAG Pipelines · Key P) -->
+  <div id="playbooksModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="playbooksModalTitle">
+    <div class="modal-card playbooks-modal-card">
+      <div class="modal-head">
+        <div>
+          <h3 id="playbooksModalTitle">Swarm Playbooks</h3>
+          <p class="modal-sub">Launch parallel review squads or multi-stage agent DAG pipelines</p>
+        </div>
+        <button id="closePlaybooksModal" type="button" class="icon-btn" aria-label="Close">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-body playbooks-modal-body">
+        <div class="pb-config-grid">
+          <label class="spawn-field" for="pbRepo">
+            <span class="spawn-label">Repository Path</span>
+            <input id="pbRepo" type="text" placeholder="/path/to/git/repository" autocomplete="off" />
+          </label>
+          <label class="spawn-field" for="pbAgentOverride">
+            <span class="spawn-label">Agent Override</span>
+            <select id="pbAgentOverride">
+              <option value="">Auto / Template Default</option>
+              <option value="claude">Claude Code</option>
+              <option value="codex">Codex CLI</option>
+              <option value="gemini">Gemini CLI</option>
+              <option value="aider">Aider</option>
+              <option value="opencode">OpenCode</option>
+              <option value="custom">Custom Cmd</option>
+            </select>
+          </label>
+          <label class="spawn-field spawn-span-2" for="pbGoal">
+            <span class="spawn-label">Mission Goal</span>
+            <textarea id="pbGoal" rows="2" placeholder="Describe the feature, PR, or bug goal for this playbook…"></textarea>
+          </label>
+        </div>
+
+        <div id="pbLaunchStatus" class="test-result" aria-live="polite"></div>
+
+        <div class="section-label">Playbook Templates</div>
+        <div id="pbTemplatesList" class="pb-templates-grid"></div>
+
+        <div class="section-label ops-section-gap">Active &amp; Recent Executions</div>
+        <div id="pbRunsList" class="pb-runs-list"></div>
+      </div>
     </div>
   </div>
 

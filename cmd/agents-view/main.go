@@ -30,7 +30,7 @@ import (
 	"github.com/mahmoud/agents-view/web"
 )
 
-var version = "0.3.0"
+var version = "2.0.0"
 
 func main() {
 	if len(os.Args) > 1 {
@@ -60,6 +60,9 @@ func main() {
 		budget      = flag.Float64("budget", 0, "Optional initial fleet spend budget guardrail in USD (0 = disabled)")
 		historyFile = flag.String("history-file", "", "Optional JSONL file path for persistent session replay history")
 		ledgerFile  = flag.String("ledger-file", defaultLedgerFile(), `JSON file path for persistent daily spend ledger (pass "" or "none" to disable)`)
+		rulesFile   = flag.String("rules-file", defaultRulesFile(), `JSON file path for persistent event automation rules (pass "" or "none" to disable)`)
+		shareToken  = flag.String("share-token", "", "Optional secret token for redacted read-only sharing (?token=<token>)")
+		readOnly    = flag.Bool("read-only", false, "Force redacted read-only viewer mode for all sessions")
 		showVer     = flag.Bool("version", false, "Print version and exit")
 	)
 	flag.Parse()
@@ -125,6 +128,12 @@ func main() {
 
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
 	srv := server.New(st, demoEngine, web.Assets, addr)
+	srv.SetShareConfig(*shareToken, *readOnly)
+	if rf := strings.TrimSpace(*rulesFile); rf != "" && !strings.EqualFold(rf, "none") {
+		if err := srv.SetRulesFile(rf); err != nil {
+			log.Printf("warning: persistent automation rules disabled (%q): %v", rf, err)
+		}
+	}
 	httpServer := &http.Server{
 		Addr:              addr,
 		Handler:           srv.Handler(),
@@ -138,9 +147,14 @@ func main() {
 		if *demo {
 			mode = fmt.Sprintf("demo:%d", demoEngine.Scale())
 		}
+		if *readOnly {
+			mode += ",read-only"
+		} else if strings.TrimSpace(*shareToken) != "" {
+			mode += ",share-token"
+		}
 		fmt.Printf("agents-view v%s listening on %s (mode=%s poll=%s)\n", version, url, mode, pollInterval)
 	} else {
-		printBanner(url, *demo, demoEngine.Scale(), pollInterval)
+		printBanner(url, *demo, demoEngine.Scale(), pollInterval, *shareToken, *readOnly)
 	}
 
 	if !*noOpen && !*headless {
@@ -308,6 +322,14 @@ func defaultLedgerFile() string {
 	return filepath.Join(home, ".agents-view", "spend-ledger.json")
 }
 
+func defaultRulesFile() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".agents-view", "automation-rules.json")
+}
+
 func runStatus(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	baseURL := fs.String("url", "http://127.0.0.1:7788", "Agents View server URL")
@@ -424,10 +446,17 @@ func parseWatchDirs(raw string) []string {
 	return dirs
 }
 
-func printBanner(url string, demo bool, demoScale int, poll time.Duration) {
+func printBanner(url string, demo bool, demoScale int, poll time.Duration, shareToken string, readOnly bool) {
 	mode := "Live Auto-Discovery (processes + transcripts + webhooks)"
 	if demo {
 		mode = fmt.Sprintf("Live Auto-Discovery + Demo Fleet (%d agents)", demoScale)
+	}
+	if readOnly {
+		mode = "READ-ONLY Redacted · " + mode
+	}
+	shareLine := ""
+	if tok := strings.TrimSpace(shareToken); tok != "" {
+		shareLine = fmt.Sprintf("\n  ║   Share URL : %-46s ║", truncateBanner(url+"/?token="+tok, 46))
 	}
 	fmt.Printf(`
   ╔══════════════════════════════════════════════════════════════╗
@@ -436,10 +465,10 @@ func printBanner(url string, demo bool, demoScale int, poll time.Duration) {
   ║   Dashboard : %-46s ║
   ║   Event API : %-46s ║
   ║   Mode      : %-46s ║
-  ║   Poll      : every %-40s ║
+  ║   Poll      : every %-40s ║%s
   ╚══════════════════════════════════════════════════════════════╝
   Press Ctrl+C to stop.
-`, version, url, url+"/api/events", truncateBanner(mode, 46), poll)
+`, version, url, url+"/api/events", truncateBanner(mode, 46), poll, shareLine)
 }
 
 func truncateBanner(s string, max int) string {

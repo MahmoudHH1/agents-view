@@ -16,9 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mahmoud/agents-view/internal/automation"
 	"github.com/mahmoud/agents-view/internal/collector"
 	"github.com/mahmoud/agents-view/internal/control"
 	"github.com/mahmoud/agents-view/internal/model"
+	"github.com/mahmoud/agents-view/internal/playbooks"
 	"github.com/mahmoud/agents-view/internal/spawner"
 	"github.com/mahmoud/agents-view/internal/store"
 	"github.com/mahmoud/agents-view/web"
@@ -1447,5 +1449,300 @@ func TestServerSpawnerLifecycleAndWorktreeCleanup(t *testing.T) {
 	resBadSpawn.Body.Close()
 	if resBadSpawn.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid /api/spawn, got %d", resBadSpawn.StatusCode)
+	}
+}
+
+func TestServerPlaybooksAutomationPRCIAndShareMode(t *testing.T) {
+	// Initialize a real temp git repository (no origin remote -> tests graceful PR/CI fallback).
+	repoDir := filepath.Join(t.TempDir(), "v2-repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test User")
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "main.go")
+	runGit("commit", "-m", "initial commit")
+
+	st := store.New()
+	srv := New(st, nil, web.Assets, "127.0.0.1:0")
+	defer srv.Shutdown()
+
+	rulesPath := filepath.Join(t.TempDir(), "rules.json")
+	if err := srv.SetRulesFile(rulesPath); err != nil {
+		t.Fatalf("SetRulesFile failed: %v", err)
+	}
+	srv.SetShareConfig("share-secret-42", false)
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. GET /api/playbooks returns built-in templates.
+	resPB, err := http.Get(ts.URL + "/api/playbooks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pbList struct {
+		Templates []playbooks.PlaybookTemplate `json:"templates"`
+	}
+	if err := json.NewDecoder(resPB.Body).Decode(&pbList); err != nil {
+		resPB.Body.Close()
+		t.Fatal(err)
+	}
+	resPB.Body.Close()
+	if resPB.StatusCode != http.StatusOK || len(pbList.Templates) < 4 {
+		t.Fatalf("expected >= 4 built-in playbooks, got status=%d count=%d", resPB.StatusCode, len(pbList.Templates))
+	}
+
+	// 2. POST /api/playbooks/launch with a fast 2-step custom DAG pipeline.
+	launchBody, _ := json.Marshal(playbooks.LaunchRequest{
+		RepoPath: repoDir,
+		Goal:     "hello-dag",
+		Custom: &playbooks.PlaybookTemplate{
+			ID:          "test-dag",
+			Name:        "Test DAG",
+			Description: "Two-step test pipeline",
+			Mode:        "pipeline",
+			Steps: []playbooks.PlaybookStep{
+				{ID: "step1", Name: "Producer", AgentKind: model.KindCustom, Prompt: "echo step1-{{goal}}", UseWorktree: false},
+				{ID: "step2", Name: "Consumer", AgentKind: model.KindCustom, Prompt: "echo step2-done", DependsOn: []string{"step1"}, UseWorktree: false},
+			},
+		},
+	})
+	resLaunch, err := http.Post(ts.URL+"/api/playbooks/launch", "application/json", bytes.NewReader(launchBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pbExec playbooks.PlaybookExecution
+	if err := json.NewDecoder(resLaunch.Body).Decode(&pbExec); err != nil {
+		resLaunch.Body.Close()
+		t.Fatal(err)
+	}
+	resLaunch.Body.Close()
+	if resLaunch.StatusCode != http.StatusCreated || pbExec.ID == "" {
+		t.Fatalf("POST /api/playbooks/launch status=%d exec=%+v", resLaunch.StatusCode, pbExec)
+	}
+
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		r, err := http.Get(ts.URL + "/api/playbooks/runs/" + pbExec.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = json.NewDecoder(r.Body).Decode(&pbExec)
+		r.Body.Close()
+		if pbExec.Status == playbooks.StatusCompleted || pbExec.Status == playbooks.StatusFailed {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if pbExec.Status != playbooks.StatusCompleted {
+		t.Fatalf("expected playbook execution to complete, got %+v", pbExec)
+	}
+
+	resRunsList, err := http.Get(ts.URL + "/api/playbooks/runs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runsListResp struct {
+		Executions []playbooks.PlaybookExecution `json:"executions"`
+	}
+	_ = json.NewDecoder(resRunsList.Body).Decode(&runsListResp)
+	resRunsList.Body.Close()
+	if resRunsList.StatusCode != http.StatusOK || len(runsListResp.Executions) == 0 {
+		t.Fatalf("expected playbook execution in GET /api/playbooks/runs, got status=%d resp=%+v", resRunsList.StatusCode, runsListResp)
+	}
+
+	// 3. Automation rules CRUD + live snapshot evaluation.
+	rulePayload, _ := json.Marshal(automation.Rule{
+		ID:          "rule-err-notify",
+		Name:        "Alert on error",
+		Enabled:     true,
+		Trigger:     automation.TriggerOnError,
+		Action:      automation.ActionNotify,
+		CooldownSec: 5,
+	})
+	resRule, err := http.Post(ts.URL+"/api/automation/rules", "application/json", bytes.NewReader(rulePayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var savedRule automation.Rule
+	_ = json.NewDecoder(resRule.Body).Decode(&savedRule)
+	resRule.Body.Close()
+	if resRule.StatusCode != http.StatusOK || savedRule.ID != "rule-err-notify" {
+		t.Fatalf("POST /api/automation/rules status=%d rule=%+v", resRule.StatusCode, savedRule)
+	}
+
+	// Trigger error state in store so background automation loop records a RuleEvent.
+	st.UpsertAgent(model.Agent{
+		ID:             "err-agent-1",
+		Name:           "Claude · secret-proj",
+		Kind:           model.KindClaude,
+		State:          model.StateError,
+		PID:            42424,
+		Workspace:      "/home/alice/secret-proj",
+		TranscriptPath: "/home/alice/.claude/session.jsonl",
+		CurrentAction:  "Failed with token sk-ant-api03-secretvalue12345",
+		LastActivityAt: time.Now(),
+	})
+
+	var autoEvents []automation.RuleEvent
+	evDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(evDeadline) {
+		r, err := http.Get(ts.URL + "/api/automation/events")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var evResp struct {
+			Events []automation.RuleEvent `json:"events"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&evResp)
+		r.Body.Close()
+		autoEvents = evResp.Events
+		if len(autoEvents) > 0 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if len(autoEvents) == 0 || autoEvents[0].RuleID != "rule-err-notify" {
+		t.Fatalf("expected automation rule-err-notify event, got %+v", autoEvents)
+	}
+
+	delRuleReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/automation/rules/rule-err-notify", nil)
+	resDelRule, err := http.DefaultClient.Do(delRuleReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resDelRule.Body.Close()
+	if resDelRule.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /api/automation/rules/rule-err-notify status=%d, want 200", resDelRule.StatusCode)
+	}
+
+	// 4. Spawner PR/CI endpoints on a worktree run.
+	useWT := true
+	spBody, _ := json.Marshal(spawner.SpawnRequest{
+		AgentKind:   model.KindCustom,
+		RepoPath:    repoDir,
+		Prompt:      "echo pr-ready",
+		UseWorktree: &useWT,
+	})
+	resSp, err := http.Post(ts.URL+"/api/spawn", "application/json", bytes.NewReader(spBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wtRun spawner.ManagedRun
+	_ = json.NewDecoder(resSp.Body).Decode(&wtRun)
+	resSp.Body.Close()
+	if resSp.StatusCode != http.StatusCreated || wtRun.Branch == "" {
+		t.Fatalf("POST /api/spawn status=%d run=%+v", resSp.StatusCode, wtRun)
+	}
+
+	resPR, err := http.Post(ts.URL+"/api/runs/"+wtRun.ID+"/pr", "application/json", strings.NewReader(`{"title":"feat: test pr"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prRes spawner.PRResult
+	_ = json.NewDecoder(resPR.Body).Decode(&prRes)
+	resPR.Body.Close()
+	if resPR.StatusCode != http.StatusOK || prRes.Branch != wtRun.Branch {
+		t.Fatalf("POST /api/runs/{id}/pr status=%d res=%+v", resPR.StatusCode, prRes)
+	}
+
+	resCI, err := http.Get(ts.URL + "/api/runs/" + wtRun.ID + "/ci")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ciRes spawner.CIStatusResult
+	_ = json.NewDecoder(resCI.Body).Decode(&ciRes)
+	resCI.Body.Close()
+	if resCI.StatusCode != http.StatusOK || ciRes.Branch != wtRun.Branch {
+		t.Fatalf("GET /api/runs/{id}/ci status=%d res=%+v", resCI.StatusCode, ciRes)
+	}
+
+	resFix, err := http.Post(ts.URL+"/api/runs/"+wtRun.ID+"/fix-ci", "application/json", strings.NewReader(`{"failure_log":"unit test failed"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixRun spawner.ManagedRun
+	_ = json.NewDecoder(resFix.Body).Decode(&fixRun)
+	resFix.Body.Close()
+	if resFix.StatusCode != http.StatusCreated || fixRun.ID == "" {
+		t.Fatalf("POST /api/runs/{id}/fix-ci status=%d run=%+v", resFix.StatusCode, fixRun)
+	}
+
+	// 5. Share-token read-only mode redacts snapshot and blocks writes with 403.
+	resShareSnap, err := http.Get(ts.URL + "/api/snapshot?token=share-secret-42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shareSnap model.FleetSnapshot
+	if err := json.NewDecoder(resShareSnap.Body).Decode(&shareSnap); err != nil {
+		resShareSnap.Body.Close()
+		t.Fatal(err)
+	}
+	resShareSnap.Body.Close()
+	if resShareSnap.StatusCode != http.StatusOK || !shareSnap.ReadOnly {
+		t.Fatalf("expected read_only=true on shared snapshot, got status=%d ro=%v", resShareSnap.StatusCode, shareSnap.ReadOnly)
+	}
+	foundRedacted := false
+	for _, ag := range shareSnap.Agents {
+		if ag.ID == "err-agent-1" {
+			foundRedacted = true
+			if ag.PID != 0 || ag.TranscriptPath != "" {
+				t.Fatalf("expected PID and TranscriptPath redacted, got pid=%d tp=%q", ag.PID, ag.TranscriptPath)
+			}
+			if strings.Contains(ag.Workspace, "/home/alice") {
+				t.Fatalf("expected home path redacted in workspace, got %q", ag.Workspace)
+			}
+			if strings.Contains(ag.CurrentAction, "sk-ant-api03") {
+				t.Fatalf("expected API key redacted in CurrentAction, got %q", ag.CurrentAction)
+			}
+		}
+	}
+	if !foundRedacted {
+		t.Fatal("expected err-agent-1 in shared snapshot")
+	}
+
+	// Mutating endpoints must return 403 Forbidden with share token.
+	for _, path := range []string{"/api/spawn", "/api/playbooks/launch", "/api/automation/rules", "/api/demo"} {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+path+"?token=share-secret-42", strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 on shared POST %s, got %d", path, resp.StatusCode)
+		}
+	}
+
+	// Remote non-loopback request without token must return 401 Unauthorized.
+	rr := httptest.NewRecorder()
+	remoteReq := httptest.NewRequest(http.MethodGet, "http://example.local/api/snapshot", nil)
+	remoteReq.RemoteAddr = "203.0.113.10:54321"
+	srv.Handler().ServeHTTP(rr, remoteReq)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for remote request without share token, got %d", rr.Code)
+	}
+
+	// Remote request with Bearer token succeeds in read-only mode.
+	rr2 := httptest.NewRecorder()
+	remoteAuthReq := httptest.NewRequest(http.MethodGet, "http://example.local/api/health", nil)
+	remoteAuthReq.RemoteAddr = "203.0.113.10:54321"
+	remoteAuthReq.Header.Set("Authorization", "Bearer share-secret-42")
+	srv.Handler().ServeHTTP(rr2, remoteAuthReq)
+	if rr2.Code != http.StatusOK || !strings.Contains(rr2.Body.String(), `"read_only":true`) {
+		t.Fatalf("expected 200 read_only=true for remote Bearer share token, got code=%d body=%s", rr2.Code, rr2.Body.String())
 	}
 }

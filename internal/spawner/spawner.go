@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 	"unicode"
 
@@ -51,6 +50,7 @@ type SpawnRequest struct {
 	BranchName  string          `json:"branch_name,omitempty"`
 	Model       string          `json:"model,omitempty"`
 	UseWorktree *bool           `json:"use_worktree,omitempty"` // default true
+	UsePTY      *bool           `json:"use_pty,omitempty"`
 }
 
 // ManagedRun represents the observable metadata and status of a spawned agent run.
@@ -71,6 +71,7 @@ type ManagedRun struct {
 	StartedAt    time.Time       `json:"started_at"`
 	EndedAt      *time.Time      `json:"ended_at,omitempty"`
 	OutputLines  int             `json:"output_lines"`
+	PTYActive    bool            `json:"pty_active,omitempty"`
 }
 
 // OutputChunk returns an incremental slice of buffered output lines for a managed run.
@@ -106,8 +107,10 @@ type managedProcess struct {
 	project     string
 	cmd         *exec.Cmd
 
-	stdinMu sync.Mutex
-	stdin   io.WriteCloser
+	stdinMu   sync.Mutex
+	stdin     io.WriteCloser
+	isPTY     bool
+	ptyCloser io.Closer
 
 	stopping bool
 	doneCh   chan struct{}
@@ -167,6 +170,10 @@ func (m *Manager) Spawn(req SpawnRequest) (ManagedRun, error) {
 	useWorktree := true
 	if req.UseWorktree != nil {
 		useWorktree = *req.UseWorktree
+	}
+	usePTY := false
+	if req.UsePTY != nil {
+		usePTY = *req.UsePTY
 	}
 
 	binName, args, err := buildAgentCommand(kind, prompt, modelName)
@@ -230,32 +237,77 @@ func (m *Manager) Spawn(req SpawnRequest) (ManagedRun, error) {
 
 	cmd := exec.Command(binPath, args...)
 	cmd.Dir = runDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		cleanupNewWorktree()
-		return ManagedRun{}, fmt.Errorf("create stdin pipe: %w", err)
+	var (
+		stdinWriter io.WriteCloser
+		outReader   io.ReadCloser
+		outWriter   *os.File
+		ptySlave    *os.File
+		ptyCloser   io.Closer
+		ptyActive   bool
+	)
+
+	if usePTY {
+		if master, slave, ptyErr := openPTYFunc(); ptyErr == nil {
+			ptyActive = true
+			ptySlave = slave
+			ptyFile := &onceCloseFile{f: master}
+			ptyCloser = ptyFile
+			stdinWriter = ptyFile
+			outReader = ptyFile
+			cmd.Stdin = slave
+			cmd.Stdout = slave
+			cmd.Stderr = slave
+			configureCmdProcAttr(cmd, true)
+		}
 	}
 
-	outReader, outWriter, err := os.Pipe()
-	if err != nil {
-		_ = stdinPipe.Close()
-		cleanupNewWorktree()
-		return ManagedRun{}, fmt.Errorf("create output pipe: %w", err)
+	if !ptyActive {
+		configureCmdProcAttr(cmd, false)
+		stdinPipe, err := cmd.StdinPipe()
+		if err != nil {
+			cleanupNewWorktree()
+			return ManagedRun{}, fmt.Errorf("create stdin pipe: %w", err)
+		}
+		pipeReader, pipeWriter, err := os.Pipe()
+		if err != nil {
+			_ = stdinPipe.Close()
+			cleanupNewWorktree()
+			return ManagedRun{}, fmt.Errorf("create output pipe: %w", err)
+		}
+		stdinWriter = stdinPipe
+		outReader = pipeReader
+		outWriter = pipeWriter
+		cmd.Stdout = pipeWriter
+		cmd.Stderr = pipeWriter
 	}
-	cmd.Stdout = outWriter
-	cmd.Stderr = outWriter
+
+	if usePTY || ptyActive {
+		cmd.Env = withEnvOverrides(os.Environ(), map[string]string{
+			"TERM":           "xterm-256color",
+			"CLICOLOR_FORCE": "1",
+		})
+	}
 
 	if err := cmd.Start(); err != nil {
-		_ = stdinPipe.Close()
-		_ = outReader.Close()
-		_ = outWriter.Close()
+		if ptyActive {
+			_ = ptySlave.Close()
+			_ = ptyCloser.Close()
+		} else {
+			_ = stdinWriter.Close()
+			_ = outReader.Close()
+			_ = outWriter.Close()
+		}
 		cleanupNewWorktree()
 		return ManagedRun{}, fmt.Errorf("start agent process: %w", err)
 	}
-	// Close parent's write end so outReader receives EOF as soon as the child exits.
-	_ = outWriter.Close()
+	if ptyActive {
+		// Close parent's slave handle so master receives EOF/EIO as soon as the child exits.
+		_ = ptySlave.Close()
+	} else {
+		// Close parent's write end so outReader receives EOF as soon as the child exits.
+		_ = outWriter.Close()
+	}
 
 	now := time.Now()
 	projectName := filepath.Base(absRepo)
@@ -276,12 +328,15 @@ func (m *Manager) Spawn(req SpawnRequest) (ManagedRun, error) {
 			PID:          cmd.Process.Pid,
 			Status:       StatusRunning,
 			StartedAt:    now,
+			PTYActive:    ptyActive,
 		},
 		gitRepoRoot: gitRepoRoot,
 		runDir:      runDir,
 		project:     projectName,
 		cmd:         cmd,
-		stdin:       stdinPipe,
+		stdin:       stdinWriter,
+		isPTY:       ptyActive,
+		ptyCloser:   ptyCloser,
 		doneCh:      make(chan struct{}),
 		lines:       make([]string, 0, 64),
 	}
@@ -454,18 +509,18 @@ func (m *Manager) Stop(id string) error {
 	p.closeStdin()
 
 	if pid > 0 {
-		if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+		if err := terminateProcess(p.cmd, pid, false); err != nil {
 			return fmt.Errorf("send SIGTERM to process group %d: %w", pid, err)
 		}
-		go func(pgid int, done <-chan struct{}) {
+		go func(cmd *exec.Cmd, pgid int, done <-chan struct{}) {
 			timer := time.NewTimer(5 * time.Second)
 			defer timer.Stop()
 			select {
 			case <-done:
 			case <-timer.C:
-				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+				_ = terminateProcess(cmd, pgid, true)
 			}
-		}(pid, p.doneCh)
+		}(p.cmd, pid, p.doneCh)
 	}
 	return nil
 }
@@ -623,7 +678,7 @@ func (m *Manager) Shutdown() {
 		pid := p.run.PID
 		p.mu.RUnlock()
 		if pid > 0 {
-			_ = syscall.Kill(-pid, syscall.SIGTERM)
+			_ = terminateProcess(p.cmd, pid, false)
 		}
 	}
 
@@ -640,7 +695,7 @@ func (m *Manager) Shutdown() {
 				stillRunning := rem.run.Status == StatusRunning
 				rem.mu.RUnlock()
 				if stillRunning && pid > 0 {
-					_ = syscall.Kill(-pid, syscall.SIGKILL)
+					_ = terminateProcess(rem.cmd, pid, true)
 				}
 			}
 			killWait := time.NewTimer(1 * time.Second)
@@ -757,6 +812,7 @@ func (m *Manager) waitProcess(p *managedProcess, readerDone <-chan struct{}, emi
 	case <-readerDone:
 	case <-time.After(2 * time.Second):
 	}
+	p.closePTY()
 	select {
 	case <-emitterDone:
 	case <-time.After(1 * time.Second):
@@ -867,9 +923,56 @@ func (p *managedProcess) closeStdin() {
 	p.stdinMu.Lock()
 	defer p.stdinMu.Unlock()
 	if p.stdin != nil {
-		_ = p.stdin.Close()
+		if !p.isPTY {
+			_ = p.stdin.Close()
+		}
 		p.stdin = nil
 	}
+}
+
+func (p *managedProcess) closePTY() {
+	if p.ptyCloser != nil {
+		_ = p.ptyCloser.Close()
+	}
+}
+
+var openPTYFunc = openPTY
+
+type onceCloseFile struct {
+	f    *os.File
+	once sync.Once
+}
+
+func (o *onceCloseFile) Read(b []byte) (int, error)  { return o.f.Read(b) }
+func (o *onceCloseFile) Write(b []byte) (int, error) { return o.f.Write(b) }
+func (o *onceCloseFile) Close() error {
+	var err error
+	o.once.Do(func() {
+		err = o.f.Close()
+	})
+	return err
+}
+
+func withEnvOverrides(base []string, overrides map[string]string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	seen := make(map[string]bool, len(overrides))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok {
+			if val, exists := overrides[k]; exists {
+				out = append(out, k+"="+val)
+				seen[k] = true
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	for k, v := range overrides {
+		if !seen[k] {
+			out = append(out, k+"="+v)
+		}
+	}
+	return out
 }
 
 func (p *managedProcess) snapshot() ManagedRun {

@@ -3,22 +3,27 @@ package server
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/mahmoud/agents-view/internal/automation"
 	"github.com/mahmoud/agents-view/internal/collector"
 	"github.com/mahmoud/agents-view/internal/control"
 	"github.com/mahmoud/agents-view/internal/model"
 	"github.com/mahmoud/agents-view/internal/otlp"
+	"github.com/mahmoud/agents-view/internal/playbooks"
 	"github.com/mahmoud/agents-view/internal/spawner"
 	"github.com/mahmoud/agents-view/internal/store"
 )
@@ -33,26 +38,39 @@ const (
 
 // Server serves the embedded Agents View dashboard and real-time telemetry API.
 type Server struct {
-	store     *store.Store
-	demo      *collector.DemoEngine
-	approvals *control.ApprovalBroker
-	spawner   *spawner.Manager
-	webFS     fs.FS
-	mux       *http.ServeMux
-	addr      string
-	etags     map[string]string
+	store         *store.Store
+	demo          *collector.DemoEngine
+	approvals     *control.ApprovalBroker
+	spawner       *spawner.Manager
+	playbooks     *playbooks.Manager
+	automation    *automation.Engine
+	webFS         fs.FS
+	mux           *http.ServeMux
+	addr          string
+	etags         map[string]string
+	shareMu       sync.RWMutex
+	shareToken    string
+	forceReadOnly bool
+	autoStop      chan struct{}
+	autoDone      chan struct{}
+	shutdownOnce  sync.Once
 }
 
 // New constructs a configured HTTP Server.
 func New(st *store.Store, demo *collector.DemoEngine, webAssets fs.FS, addr string) *Server {
+	sp := spawner.NewManager(st)
 	s := &Server{
-		store:   st,
-		demo:    demo,
-		spawner: spawner.NewManager(st),
-		webFS:   webAssets,
-		mux:     http.NewServeMux(),
-		addr:    addr,
-		etags:   buildAssetETags(webAssets),
+		store:      st,
+		demo:       demo,
+		spawner:    sp,
+		playbooks:  playbooks.NewManager(sp),
+		automation: automation.NewEngine(),
+		webFS:      webAssets,
+		mux:        http.NewServeMux(),
+		addr:       addr,
+		etags:      buildAssetETags(webAssets),
+		autoStop:   make(chan struct{}),
+		autoDone:   make(chan struct{}),
 	}
 	s.approvals = control.NewApprovalBroker(func(items []control.ApprovalItem) {
 		list := make([]model.PendingApproval, 0, len(items))
@@ -71,7 +89,72 @@ func New(st *store.Store, demo *collector.DemoEngine, webAssets fs.FS, addr stri
 		s.store.SetPendingApprovals(list)
 	})
 	s.registerRoutes()
+	go s.runAutomationLoop()
 	return s
+}
+
+// SetShareConfig configures read-only sharing and optional share-token protection.
+func (s *Server) SetShareConfig(token string, readOnly bool) {
+	s.shareMu.Lock()
+	s.shareToken = strings.TrimSpace(token)
+	s.forceReadOnly = readOnly
+	s.shareMu.Unlock()
+}
+
+// SetRulesFile configures persistent JSON storage for event automation rules.
+func (s *Server) SetRulesFile(path string) error {
+	if s.automation == nil {
+		return nil
+	}
+	return s.automation.SetFile(path)
+}
+
+func (s *Server) runAutomationLoop() {
+	defer close(s.autoDone)
+	if s.store == nil || s.automation == nil {
+		return
+	}
+	sub := s.store.Subscribe()
+	defer s.store.Unsubscribe(sub)
+
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+
+	const minEvalGap = 250 * time.Millisecond
+	lastEval := time.Time{}
+
+	evalNow := func() {
+		s.automation.Evaluate(s.store.Snapshot())
+		lastEval = time.Now()
+	}
+
+	for {
+		select {
+		case <-s.autoStop:
+			return
+		case _, ok := <-sub:
+			if !ok {
+				return
+			}
+			// Drain queued notifications.
+		drain:
+			for {
+				select {
+				case _, ok2 := <-sub:
+					if !ok2 {
+						return
+					}
+				default:
+					break drain
+				}
+			}
+			if time.Since(lastEval) >= minEvalGap {
+				evalNow()
+			}
+		case <-ticker.C:
+			evalNow()
+		}
+	}
 }
 
 func buildAssetETags(webAssets fs.FS) map[string]string {
@@ -101,14 +184,25 @@ func buildAssetETags(webAssets fs.FS) map[string]string {
 
 // Handler returns the root http.Handler (useful for testing).
 func (s *Server) Handler() http.Handler {
-	return withAPICacheAndCORS(s.mux)
+	return withAPICacheAndCORS(s.withShareGuard(s.mux))
 }
 
-// Shutdown gracefully stops managed child processes spawned by the server.
+// Shutdown gracefully stops managed child processes, playbooks, and automation loops.
 func (s *Server) Shutdown() {
-	if s.spawner != nil {
-		s.spawner.Shutdown()
-	}
+	s.shutdownOnce.Do(func() {
+		if s.autoStop != nil {
+			close(s.autoStop)
+			if s.autoDone != nil {
+				<-s.autoDone
+			}
+		}
+		if s.playbooks != nil {
+			s.playbooks.Shutdown()
+		}
+		if s.spawner != nil {
+			s.spawner.Shutdown()
+		}
+	})
 }
 
 func (s *Server) registerRoutes() {
@@ -136,6 +230,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/runs", s.handleRuns)
 	s.mux.HandleFunc("/api/runs/", s.handleRunByID)
 	s.mux.HandleFunc("/api/spawn", s.handleSpawn)
+	s.mux.HandleFunc("/api/playbooks", s.handlePlaybooks)
+	s.mux.HandleFunc("/api/playbooks/launch", s.handlePlaybooksLaunch)
+	s.mux.HandleFunc("/api/playbooks/runs", s.handlePlaybookRuns)
+	s.mux.HandleFunc("/api/playbooks/runs/", s.handlePlaybookRunByID)
+	s.mux.HandleFunc("/api/automation/rules", s.handleAutomationRules)
+	s.mux.HandleFunc("/api/automation/rules/", s.handleAutomationRuleByID)
+	s.mux.HandleFunc("/api/automation/events", s.handleAutomationEvents)
 	s.mux.HandleFunc("/v1/traces", s.handleOTLPTraces)
 
 	if s.webFS != nil {
@@ -166,17 +267,28 @@ func (s *Server) demoScale() int {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	s.shareMu.RLock()
+	shareEnabled := s.shareToken != "" || s.forceReadOnly
+	s.shareMu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status":     "ok",
-		"demo_mode":  s.store.DemoMode(),
-		"demo_scale": s.demoScale(),
-		"timestamp":  time.Now().UTC(),
+		"status":        "ok",
+		"demo_mode":     s.store.DemoMode(),
+		"demo_scale":    s.demoScale(),
+		"read_only":     s.isReadOnlyRequest(r),
+		"share_enabled": shareEnabled,
+		"timestamp":     time.Now().UTC(),
 	})
 }
 
 func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.isReadOnlyRequest(r) {
+		snap := automation.RedactSnapshot(s.store.Snapshot())
+		snap.ReadOnly = true
+		writeJSON(w, http.StatusOK, snap)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -191,6 +303,9 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snap := s.store.Snapshot()
+	if s.isReadOnlyRequest(r) {
+		snap = automation.RedactSnapshot(snap)
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"agents": snap.Agents,
 		"stats":  snap.Stats,
@@ -230,12 +345,23 @@ func (s *Server) handleAgentByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := rest
-	agent, ok := s.store.GetAgent(id)
-	if !ok {
+	snap := s.store.Snapshot()
+	if s.isReadOnlyRequest(r) {
+		snap = automation.RedactSnapshot(snap)
+	}
+	var agent model.Agent
+	found := false
+	for _, ag := range snap.Agents {
+		if ag.ID == id {
+			agent = ag
+			found = true
+			break
+		}
+	}
+	if !found {
 		http.Error(w, "agent not found", http.StatusNotFound)
 		return
 	}
-	snap := s.store.Snapshot()
 	var agentEvents []model.ActivityEvent
 	for _, ev := range snap.Events {
 		if ev.AgentID == id {
@@ -350,6 +476,10 @@ func (s *Server) handleAgentNudge(w http.ResponseWriter, r *http.Request, id str
 func (s *Server) handleAgentTranscript(w http.ResponseWriter, r *http.Request, id string) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.isReadOnlyRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "read-only share session"})
 		return
 	}
 	agent, ok := s.store.GetAgent(id)
@@ -483,6 +613,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		snap := s.store.Snapshot()
+		if s.isReadOnlyRequest(r) {
+			snap = automation.RedactSnapshot(snap)
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"events": snap.Events,
 		})
@@ -589,6 +722,10 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.isReadOnlyRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "read-only share session"})
 		return
 	}
 	file := strings.TrimSpace(r.URL.Query().Get("file"))
@@ -704,6 +841,10 @@ func (s *Server) handleHistoryFrame(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "history frame not found", http.StatusNotFound)
 		return
 	}
+	if s.isReadOnlyRequest(r) {
+		frame.Snapshot = automation.RedactSnapshot(frame.Snapshot)
+		frame.Snapshot.ReadOnly = true
+	}
 	writeJSON(w, http.StatusOK, frame)
 }
 
@@ -747,6 +888,12 @@ func (s *Server) handleSpendDigest(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleApprovals(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.isReadOnlyRequest(r) {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"approvals": []control.ApprovalItem{},
+		})
 		return
 	}
 	pending := s.approvals.Pending()
@@ -946,6 +1093,12 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if s.isReadOnlyRequest(r) {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"runs": []spawner.ManagedRun{},
+		})
+		return
+	}
 	runs := s.spawner.List()
 	if runs == nil {
 		runs = []spawner.ManagedRun{}
@@ -1005,6 +1158,12 @@ func (s *Server) handleRunByID(w http.ResponseWriter, r *http.Request) {
 			s.handleRunCleanup(w, r, id)
 		case "merge":
 			s.handleRunMerge(w, r, id)
+		case "pr":
+			s.handleRunPR(w, r, id)
+		case "ci":
+			s.handleRunCI(w, r, id)
+		case "fix-ci":
+			s.handleRunFixCI(w, r, id)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1136,6 +1295,273 @@ func (s *Server) handleRunMerge(w http.ResponseWriter, r *http.Request, id strin
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) handleRunPR(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	body, ok := readLimitedBody(w, r, maxControlBodyBytes)
+	if !ok {
+		return
+	}
+	var req struct {
+		Title string `json:"title"`
+		Body  string `json:"body"`
+	}
+	if len(bytes.TrimSpace(body)) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": "invalid JSON payload: " + err.Error(),
+			})
+			return
+		}
+	}
+	res, err := s.spawner.CreatePR(id, req.Title, req.Body)
+	if err != nil {
+		status := http.StatusBadRequest
+		if _, exists := s.spawner.Get(id); !exists {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRunCI(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.isReadOnlyRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "read-only share session"})
+		return
+	}
+	res, err := s.spawner.CheckPRStatus(id)
+	if err != nil {
+		status := http.StatusBadRequest
+		if _, exists := s.spawner.Get(id); !exists {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRunFixCI(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	body, ok := readLimitedBody(w, r, maxSpawnBodyBytes)
+	if !ok {
+		return
+	}
+	var req struct {
+		FailureLog string `json:"failure_log"`
+	}
+	if len(bytes.TrimSpace(body)) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": "invalid JSON payload: " + err.Error(),
+			})
+			return
+		}
+	}
+	run, err := s.spawner.AutoFixCI(id, req.FailureLog)
+	if err != nil {
+		status := http.StatusBadRequest
+		if _, exists := s.spawner.Get(id); !exists {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, run)
+}
+
+func (s *Server) handlePlaybooks(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	repo := strings.TrimSpace(r.URL.Query().Get("repo"))
+	if s.isReadOnlyRequest(r) {
+		repo = ""
+	}
+	templates := s.playbooks.Templates(repo)
+	if templates == nil {
+		templates = []playbooks.PlaybookTemplate{}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"templates": templates,
+	})
+}
+
+func (s *Server) handlePlaybooksLaunch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	body, ok := readLimitedBody(w, r, maxSpawnBodyBytes)
+	if !ok {
+		return
+	}
+	var req playbooks.LaunchRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "invalid JSON payload: " + err.Error(),
+		})
+		return
+	}
+	execState, err := s.playbooks.Launch(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, execState)
+}
+
+func (s *Server) handlePlaybookRuns(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.isReadOnlyRequest(r) {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"executions": []playbooks.PlaybookExecution{},
+		})
+		return
+	}
+	execs := s.playbooks.ListExecutions()
+	if execs == nil {
+		execs = []playbooks.PlaybookExecution{}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"executions": execs,
+	})
+}
+
+func (s *Server) handlePlaybookRunByID(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/playbooks/runs/"), "/")
+	if rest == "" {
+		http.NotFound(w, r)
+		return
+	}
+	if parts := strings.SplitN(rest, "/", 2); len(parts) == 2 {
+		id, action := parts[0], parts[1]
+		if id == "" || action != "cancel" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := s.playbooks.Cancel(id); err != nil {
+			status := http.StatusBadRequest
+			if _, exists := s.playbooks.GetExecution(id); !exists {
+				status = http.StatusNotFound
+			}
+			writeJSON(w, status, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.isReadOnlyRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "read-only share session"})
+		return
+	}
+	execState, ok := s.playbooks.GetExecution(rest)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "playbook execution not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, execState)
+}
+
+func (s *Server) handleAutomationRules(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		if s.isReadOnlyRequest(r) {
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"rules": []automation.Rule{},
+			})
+			return
+		}
+		rules := s.automation.ListRules()
+		if rules == nil {
+			rules = []automation.Rule{}
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"rules": rules,
+		})
+	case http.MethodPost:
+		body, ok := readLimitedBody(w, r, maxControlBodyBytes)
+		if !ok {
+			return
+		}
+		var rule automation.Rule
+		if err := json.Unmarshal(body, &rule); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": "invalid JSON payload: " + err.Error(),
+			})
+			return
+		}
+		saved, err := s.automation.UpsertRule(rule)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, saved)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleAutomationRuleByID(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/automation/rules/"), "/")
+	if id == "" || strings.Contains(id, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodDelete {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.automation.DeleteRule(id) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "automation rule not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAutomationEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.isReadOnlyRequest(r) {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"events": []automation.RuleEvent{},
+		})
+		return
+	}
+	events := s.automation.Events()
+	if events == nil {
+		events = []automation.RuleEvent{}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"events": events,
+	})
+}
+
 func extractApprovalToolInput(input map[string]interface{}) (cmdStr, filePath, desc string) {
 	if len(input) == 0 {
 		return "", "", ""
@@ -1260,8 +1686,20 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	sub := s.store.Subscribe()
 	defer s.store.Unsubscribe(sub)
 
+	readOnly := s.isReadOnlyRequest(r)
 	send := func() error {
-		data := s.store.SnapshotJSON()
+		var data []byte
+		if readOnly {
+			snap := automation.RedactSnapshot(s.store.Snapshot())
+			snap.ReadOnly = true
+			var err error
+			data, err = json.Marshal(snap)
+			if err != nil {
+				return err
+			}
+		} else {
+			data = s.store.SnapshotJSON()
+		}
 		_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		if _, err := fmt.Fprintf(w, "event: snapshot\ndata: %s\n\n", data); err != nil {
 			return err
@@ -1397,6 +1835,103 @@ func isAllowedOrigin(origin string) bool {
 	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
+func (s *Server) extractRequestShareToken(r *http.Request) string {
+	if t := strings.TrimSpace(r.URL.Query().Get("token")); t != "" {
+		return t
+	}
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		if t := strings.TrimSpace(auth[7:]); t != "" {
+			return t
+		}
+	}
+	if t := strings.TrimSpace(r.Header.Get("X-Share-Token")); t != "" {
+		return t
+	}
+	if c, err := r.Cookie("av_share_token"); err == nil {
+		if t := strings.TrimSpace(c.Value); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func tokenMatches(provided, expected string) bool {
+	if provided == "" || expected == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
+}
+
+func isLoopbackRemote(remoteAddr string) bool {
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if host == "" || strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (s *Server) isReadOnlyRequest(r *http.Request) bool {
+	s.shareMu.RLock()
+	token := s.shareToken
+	force := s.forceReadOnly
+	s.shareMu.RUnlock()
+	if force {
+		return true
+	}
+	if token == "" {
+		return false
+	}
+	return tokenMatches(s.extractRequestShareToken(r), token)
+}
+
+func (s *Server) withShareGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.shareMu.RLock()
+		token := s.shareToken
+		force := s.forceReadOnly
+		s.shareMu.RUnlock()
+
+		provided := s.extractRequestShareToken(r)
+		matchedToken := token != "" && tokenMatches(provided, token)
+
+		// If a remote (non-localhost) client connects while share-token protection is enabled,
+		// require a matching share token and confine them to read-only access.
+		if token != "" && !isLoopbackRemote(r.RemoteAddr) && !matchedToken {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{
+				"error": "share token required for remote access",
+			})
+			return
+		}
+
+		// Persist valid ?token=... into an HttpOnly cookie on page navigation so asset and SSE
+		// calls from the shared browser tab inherit read-only share mode automatically.
+		if matchedToken && strings.TrimSpace(r.URL.Query().Get("token")) != "" && r.Method == http.MethodGet &&
+			!strings.HasPrefix(r.URL.Path, "/api/") && !strings.HasPrefix(r.URL.Path, "/v1/") {
+			http.SetCookie(w, &http.Cookie{
+				Name:     "av_share_token",
+				Value:    token,
+				Path:     "/",
+				HttpOnly: true,
+				SameSite: http.SameSiteLaxMode,
+			})
+		}
+
+		if (force || matchedToken) && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error": "read-only share session",
+			})
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
 func withAPICacheAndCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/v1/") {
@@ -1408,7 +1943,7 @@ func withAPICacheAndCORS(next http.Handler) http.Handler {
 			if isAllowedOrigin(origin) {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Share-Token")
 			} else if r.Method == http.MethodOptions ||
 				r.Method == http.MethodPost ||
 				r.Method == http.MethodPut ||

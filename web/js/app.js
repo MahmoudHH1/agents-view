@@ -489,6 +489,19 @@ const state = {
   _runPollTimer: null,
   _runOutputReqToken: null,
   _runActionInFlight: new Set(),
+  runCIStatus: new Map(),
+  runPRUrls: new Map(),
+  readOnly: false,
+  playbooksModalOpen: false,
+  playbooksModalOpener: null,
+  playbookTemplates: [],
+  playbookRuns: [],
+  _playbooksPollTimer: null,
+  _playbookLaunchInFlight: false,
+  _playbookCancelInFlight: new Set(),
+  automationRules: [],
+  automationEvents: [],
+  _autoInFlight: false,
   replayMode: false,
   replayPlaying: false,
   replaySpeed: 1,
@@ -538,6 +551,7 @@ const els = {
   inspectorPanel: document.getElementById('inspectorPanel'),
   connectionDot: document.getElementById('connectionDot'),
   connectionLabel: document.getElementById('connectionLabel'),
+  readOnlyBadge: document.getElementById('readOnlyBadge'),
   hostLabel: document.getElementById('hostLabel'),
   kpiActive: document.getElementById('kpiActive'),
   kpiLeads: document.getElementById('kpiLeads'),
@@ -581,6 +595,15 @@ const els = {
   installHooksSnippet: document.getElementById('installHooksSnippet'),
   otlpSnippet: document.getElementById('otlpSnippet'),
   relaySnippet: document.getElementById('relaySnippet'),
+  opsAutoCount: document.getElementById('opsAutoCount'),
+  autoRulesList: document.getElementById('autoRulesList'),
+  autoRuleName: document.getElementById('autoRuleName'),
+  autoRuleTrigger: document.getElementById('autoRuleTrigger'),
+  autoRuleAction: document.getElementById('autoRuleAction'),
+  autoRuleTarget: document.getElementById('autoRuleTarget'),
+  autoRuleAddBtn: document.getElementById('autoRuleAddBtn'),
+  autoRuleStatus: document.getElementById('autoRuleStatus'),
+  autoEventsList: document.getElementById('autoEventsList'),
   cmdPaletteBtn: document.getElementById('cmdPaletteBtn'),
   audioToggleBtn: document.getElementById('audioToggleBtn'),
   audioIconOff: document.getElementById('audioIconOff'),
@@ -677,7 +700,9 @@ const els = {
   fleetSwarmGrid: document.getElementById('fleetSwarmGrid'),
   fleetTopologyView: document.getElementById('fleetTopologyView'),
   fleetSpawnBtn: document.getElementById('fleetSpawnBtn'),
+  fleetPlaybooksBtn: document.getElementById('fleetPlaybooksBtn'),
   spawnAgentBtn: document.getElementById('spawnAgentBtn'),
+  playbooksBtn: document.getElementById('playbooksBtn'),
   spawnModal: document.getElementById('spawnModal'),
   closeSpawnModal: document.getElementById('closeSpawnModal'),
   spawnForm: document.getElementById('spawnForm'),
@@ -687,8 +712,17 @@ const els = {
   spawnModel: document.getElementById('spawnModel'),
   spawnPrompt: document.getElementById('spawnPrompt'),
   spawnWorktree: document.getElementById('spawnWorktree'),
+  spawnUsePTY: document.getElementById('spawnUsePTY'),
   spawnSubmitBtn: document.getElementById('spawnSubmitBtn'),
   spawnResult: document.getElementById('spawnResult'),
+  playbooksModal: document.getElementById('playbooksModal'),
+  closePlaybooksModal: document.getElementById('closePlaybooksModal'),
+  pbRepo: document.getElementById('pbRepo'),
+  pbAgentOverride: document.getElementById('pbAgentOverride'),
+  pbGoal: document.getElementById('pbGoal'),
+  pbLaunchStatus: document.getElementById('pbLaunchStatus'),
+  pbTemplatesList: document.getElementById('pbTemplatesList'),
+  pbRunsList: document.getElementById('pbRunsList'),
   fcAll: document.getElementById('fcAll'),
   fcAttn: document.getElementById('fcAttn'),
   fcActive: document.getElementById('fcActive'),
@@ -828,6 +862,10 @@ async function fetchInitialSnapshot() {
 function applySnapshot(snap) {
   if (!snap) return;
   state.liveSnapshot = snap;
+  const nextReadOnly = Boolean(snap.read_only);
+  state.readOnly = nextReadOnly;
+  document.documentElement.dataset.readonly = nextReadOnly ? 'true' : 'false';
+  els.readOnlyBadge?.classList.toggle('hidden', !nextReadOnly);
   if (state.replayMode) {
     checkCriticalAlerts(snap, !state.hasHydrated);
     checkPendingApprovals(snap, !state.hasHydrated);
@@ -1474,11 +1512,16 @@ function renderFleetTopology(snap) {
         const cleaned = Boolean(r.cleaned || st === 'cleaned');
         const hasWorktree = Boolean(r.worktree_path || r.use_worktree);
         const branch = r.branch || r.branch_name || 'detached';
+        const hasBranch = Boolean((r.branch || r.branch_name || '').trim() && branch !== 'detached');
         const wtPath = r.worktree_path || r.repo_path || '';
         const wtBase = wtPath.split('/').filter(Boolean).pop() || wtPath || 'workspace';
         const kindKey = r.agent_kind || 'custom';
         const theme = KIND_THEME[kindKey] || KIND_THEME.custom;
         const busy = state._runActionInFlight.has(r.id);
+        const ciInfo = state.runCIStatus.get(r.id) || null;
+        const prUrl = state.runPRUrls.get(r.id) || r.pr_url || '';
+        const ciClass = ciInfo?.state === 'passing' ? ' is-pass' : (ciInfo?.state === 'failing' ? ' is-fail' : '');
+        const fixAlertClass = ciInfo?.state === 'failing' ? ' is-alert' : '';
         const inspectBtn = r.agent_id
           ? `<button type="button" class="pty-action-btn" data-inspect-run-agent="${esc(r.agent_id)}">Inspect Terminal</button>`
           : '';
@@ -1488,8 +1531,23 @@ function renderFleetTopology(snap) {
         const mergeBtn = !running && !merged && hasWorktree
           ? `<button type="button" class="pty-action-btn merge" data-run-merge="${esc(r.id)}"${busy ? ' disabled' : ''}>Merge</button>`
           : '';
+        const prBtn = hasBranch && !running
+          ? `<button type="button" class="pty-action-btn pr" data-run-pr="${esc(r.id)}"${busy ? ' disabled' : ''}>Create PR</button>`
+          : '';
+        const ciBtn = hasBranch && !running
+          ? `<button type="button" class="pty-action-btn ci${ciClass}" data-run-ci="${esc(r.id)}"${busy ? ' disabled' : ''}>CI</button>`
+          : '';
+        const fixCiBtn = hasBranch && !running
+          ? `<button type="button" class="pty-action-btn fix-ci${fixAlertClass}" data-run-fix-ci="${esc(r.id)}"${busy ? ' disabled' : ''}>Fix CI</button>`
+          : '';
         const cleanBtn = !running && !cleaned && hasWorktree
           ? `<button type="button" class="pty-action-btn" data-run-cleanup="${esc(r.id)}"${busy ? ' disabled' : ''}>Clean Worktree</button>`
+          : '';
+        const ciStrip = (ciInfo || prUrl)
+          ? `<div class="pty-ci-strip${ciClass}">
+               <span>${esc(ciInfo?.summary || 'PR ready')}</span>
+               ${prUrl ? `<a class="pty-pr-link" href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">Open PR ↗</a>` : ''}
+             </div>`
           : '';
         return `
           <article class="topo-worktree-card">
@@ -1502,10 +1560,14 @@ function renderFleetTopology(snap) {
             </div>
             <div class="topo-wt-path" title="${esc(wtPath)}">${esc(wtBase)}${r.started_at ? ` · ${esc(timeAgo(r.started_at))}` : ''}</div>
             ${r.prompt ? `<div class="topo-wt-prompt" title="${esc(r.prompt)}">${esc(r.prompt)}</div>` : ''}
+            ${ciStrip}
             <div class="topo-wt-actions">
               ${inspectBtn}
               ${stopBtn}
               ${mergeBtn}
+              ${prBtn}
+              ${ciBtn}
+              ${fixCiBtn}
               ${cleanBtn}
             </div>
           </article>
@@ -2435,6 +2497,118 @@ function stripAnsiCodes(str) {
   return String(str ?? '').replace(/\u001b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\))/g, '');
 }
 
+const ANSI_FG_CLASS = {
+  30: 'ansi-gray',
+  31: 'ansi-red',
+  32: 'ansi-green',
+  33: 'ansi-yellow',
+  34: 'ansi-blue',
+  35: 'ansi-magenta',
+  36: 'ansi-cyan',
+  37: '',
+  90: 'ansi-gray',
+  91: 'ansi-red',
+  92: 'ansi-green',
+  93: 'ansi-yellow',
+  94: 'ansi-blue',
+  95: 'ansi-magenta',
+  96: 'ansi-cyan',
+  97: '',
+};
+
+function renderAnsiLine(raw) {
+  // 1. HTML-escape first so untrusted terminal bytes can never inject markup
+  let safe = esc(String(raw ?? ''));
+  // 2. Strip OSC sequences (\x1b]...\x07 or \x1b]...\x1b\\) and carriage returns
+  safe = safe
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\r/g, '');
+
+  const csiRe = /\u001b\[([0-9;?]*)([ -/]*[@-~])/g;
+  let out = '';
+  let lastIdx = 0;
+  let bold = false;
+  let dim = false;
+  let fg = '';
+  let openSpan = false;
+
+  const sanitizeChunk = (s) => s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+
+  const syncSpan = () => {
+    const classes = [];
+    if (bold) classes.push('ansi-bold');
+    if (dim) classes.push('ansi-dim');
+    if (fg) classes.push(fg);
+    const nextClass = classes.join(' ');
+    if (openSpan) {
+      out += '</span>';
+      openSpan = false;
+    }
+    if (nextClass) {
+      out += `<span class="${nextClass}">`;
+      openSpan = true;
+    }
+  };
+
+  let match;
+  while ((match = csiRe.exec(safe)) !== null) {
+    if (match.index > lastIdx) {
+      out += sanitizeChunk(safe.slice(lastIdx, match.index));
+    }
+    lastIdx = csiRe.lastIndex;
+
+    const paramsRaw = match[1] || '';
+    const finalSeq = match[2] || '';
+    if (finalSeq !== 'm' || paramsRaw.includes('?')) {
+      continue;
+    }
+
+    const parts = paramsRaw === '' ? [0] : paramsRaw.split(';').map((p) => (p === '' ? 0 : Number(p)));
+    for (let i = 0; i < parts.length; i++) {
+      const code = parts[i];
+      if (!Number.isFinite(code)) continue;
+      if (code === 0) {
+        bold = false;
+        dim = false;
+        fg = '';
+      } else if (code === 1) {
+        bold = true;
+      } else if (code === 2) {
+        dim = true;
+      } else if (code === 22) {
+        bold = false;
+        dim = false;
+      } else if (code === 39) {
+        fg = '';
+      } else if (code === 38 || code === 48) {
+        // Skip 256-color (38;5;n) or 24-bit RGB (38;2;r;g;b) arguments cleanly
+        const mode = parts[i + 1];
+        if (mode === 5) i += 2;
+        else if (mode === 2) i += 4;
+      } else if (Object.prototype.hasOwnProperty.call(ANSI_FG_CLASS, code)) {
+        fg = ANSI_FG_CLASS[code];
+      }
+    }
+    syncSpan();
+  }
+
+  if (lastIdx < safe.length) {
+    out += sanitizeChunk(safe.slice(lastIdx));
+  }
+  if (openSpan) {
+    out += '</span>';
+  }
+  return out;
+}
+
+function renderAnsiOutput(rawText) {
+  return String(rawText ?? '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => renderAnsiLine(line))
+    .join('\n');
+}
+
 function stopRunOutputPolling() {
   if (state._runPollTimer) {
     clearTimeout(state._runPollTimer);
@@ -2470,19 +2644,19 @@ async function fetchManagedRuns(force = false) {
 }
 
 function extractRunOutputText(data) {
-  if (typeof data === 'string') return stripAnsiCodes(data);
+  if (typeof data === 'string') return data;
   if (Array.isArray(data)) {
-    return stripAnsiCodes(data.map((item) => (typeof item === 'string' ? item : (item?.text ?? item?.line ?? item?.data ?? ''))).join('\n'));
+    return data.map((item) => (typeof item === 'string' ? item : (item?.text ?? item?.line ?? item?.data ?? ''))).join('\n');
   }
   if (!data || typeof data !== 'object') return '';
-  if (typeof data.output === 'string') return stripAnsiCodes(data.output);
-  if (typeof data.text === 'string') return stripAnsiCodes(data.text);
-  if (typeof data.data === 'string') return stripAnsiCodes(data.data);
+  if (typeof data.output === 'string') return data.output;
+  if (typeof data.text === 'string') return data.text;
+  if (typeof data.data === 'string') return data.data;
   const arr = data.lines || data.chunks || data.items;
   if (Array.isArray(arr)) {
     const mapped = arr.map((item) => (typeof item === 'string' ? item : (item?.text ?? item?.line ?? item?.data ?? '')));
     const hasNewlines = mapped.some((s) => s.includes('\n'));
-    return stripAnsiCodes(mapped.join(hasNewlines ? '' : '\n'));
+    return mapped.join(hasNewlines ? '' : '\n');
   }
   return '';
 }
@@ -2494,9 +2668,15 @@ function buildManagedTerminalMarkup(run) {
   const cleaned = Boolean(run.cleaned || st === 'cleaned');
   const hasWorktree = Boolean(run.worktree_path || run.use_worktree);
   const branch = run.branch || run.branch_name || 'detached';
+  const hasBranch = Boolean((run.branch || run.branch_name || '').trim() && branch !== 'detached');
   const wtFull = run.worktree_path || run.repo_path || '';
   const wtBase = wtFull.split('/').filter(Boolean).pop() || wtFull || 'worktree';
   const busy = state._runActionInFlight.has(run.id);
+  const ciInfo = state.runCIStatus.get(run.id) || null;
+  const prUrl = state.runPRUrls.get(run.id) || run.pr_url || '';
+  const ciClass = ciInfo?.state === 'passing' ? ' is-pass' : (ciInfo?.state === 'failing' ? ' is-fail' : '');
+  const fixAlertClass = ciInfo?.state === 'failing' ? ' is-alert' : '';
+  const metaKey = `${ciInfo?.state || ''}|${ciInfo?.summary || ''}|${prUrl}`;
   const cached = state.runOutputCache.get(run.id);
   const outputText = cached?.error && !cached?.text
     ? cached.error
@@ -2508,8 +2688,23 @@ function buildManagedTerminalMarkup(run) {
   const mergeBtn = !running && !merged && hasWorktree
     ? `<button type="button" class="pty-action-btn merge" data-run-merge="${esc(run.id)}"${busy ? ' disabled' : ''}>Merge</button>`
     : '';
+  const prBtn = hasBranch && !running
+    ? `<button type="button" class="pty-action-btn pr" data-run-pr="${esc(run.id)}"${busy ? ' disabled' : ''}>Create PR</button>`
+    : '';
+  const ciBtn = hasBranch && !running
+    ? `<button type="button" class="pty-action-btn ci${ciClass}" data-run-ci="${esc(run.id)}"${busy ? ' disabled' : ''}>CI</button>`
+    : '';
+  const fixCiBtn = hasBranch && !running
+    ? `<button type="button" class="pty-action-btn fix-ci${fixAlertClass}" data-run-fix-ci="${esc(run.id)}"${busy ? ' disabled' : ''}>Fix CI</button>`
+    : '';
   const cleanBtn = !running && !cleaned && hasWorktree
     ? `<button type="button" class="pty-action-btn" data-run-cleanup="${esc(run.id)}"${busy ? ' disabled' : ''}>Clean Worktree</button>`
+    : '';
+  const ciStrip = (ciInfo || prUrl)
+    ? `<div class="pty-ci-strip${ciClass}">
+         <span>${esc(ciInfo?.summary || 'PR ready')}</span>
+         ${prUrl ? `<a class="pty-pr-link" href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">Open PR ↗</a>` : ''}
+       </div>`
     : '';
   const inputHtml = running
     ? `<div class="pty-input-bar">
@@ -2519,7 +2714,7 @@ function buildManagedTerminalMarkup(run) {
     : '';
 
   return `
-    <div class="pty-shell" data-pty-run="${esc(run.id)}" data-pty-status="${esc(st)}" data-pty-busy="${busy ? '1' : '0'}">
+    <div class="pty-shell" data-pty-run="${esc(run.id)}" data-pty-status="${esc(st)}" data-pty-busy="${busy ? '1' : '0'}" data-pty-meta="${esc(metaKey)}">
       <div class="pty-worktree-bar">
         <div class="pty-wt-top">
           <div class="pty-wt-meta" title="${esc(`${branch} · ${wtFull}`)}">
@@ -2528,14 +2723,18 @@ function buildManagedTerminalMarkup(run) {
           </div>
           <span class="pty-status-pill" data-status="${esc(st)}">${esc(st)}</span>
         </div>
+        ${ciStrip}
         <div class="pty-wt-actions">
           ${stopBtn}
           ${mergeBtn}
+          ${prBtn}
+          ${ciBtn}
+          ${fixCiBtn}
           ${cleanBtn}
           <button type="button" class="pty-action-btn" data-refresh-run="${esc(run.id)}">Refresh</button>
         </div>
       </div>
-      <pre id="ptyOutput" class="pty-output">${esc(outputText)}</pre>
+      <pre id="ptyOutput" class="pty-output">${renderAnsiOutput(outputText)}</pre>
       ${inputHtml}
     </div>
   `;
@@ -2545,6 +2744,9 @@ function renderManagedTerminal(run) {
   if (!els.tabLog || !run) return;
   const st = normalizeRunStatus(run);
   const busyKey = state._runActionInFlight.has(run.id) ? '1' : '0';
+  const ciInfo = state.runCIStatus.get(run.id) || null;
+  const prUrl = state.runPRUrls.get(run.id) || run.pr_url || '';
+  const metaKey = `${ciInfo?.state || ''}|${ciInfo?.summary || ''}|${prUrl}`;
   const existingShell = els.tabLog.querySelector('.pty-shell');
   const cached = state.runOutputCache.get(run.id);
 
@@ -2552,7 +2754,8 @@ function renderManagedTerminal(run) {
     existingShell &&
     existingShell.dataset.ptyRun === run.id &&
     existingShell.dataset.ptyStatus === st &&
-    existingShell.dataset.ptyBusy === busyKey
+    existingShell.dataset.ptyBusy === busyKey &&
+    existingShell.dataset.ptyMeta === metaKey
   ) {
     const outEl = document.getElementById('ptyOutput');
     if (outEl) {
@@ -2560,8 +2763,9 @@ function renderManagedTerminal(run) {
       const nextText = cached?.error && !cached?.text
         ? cached.error
         : (cached?.text || (cached?.loading ? 'Connecting to managed agent terminal…' : 'Waiting for terminal output…'));
-      if (outEl.textContent !== nextText) {
-        outEl.textContent = nextText;
+      if (outEl._lastRawAnsiText !== nextText) {
+        outEl._lastRawAnsiText = nextText;
+        outEl.innerHTML = renderAnsiOutput(nextText);
         if (nearBottom) {
           outEl.scrollTop = outEl.scrollHeight;
         }
@@ -2577,7 +2781,12 @@ function renderManagedTerminal(run) {
 
   els.tabLog.innerHTML = buildManagedTerminalMarkup(run);
   const outEl = document.getElementById('ptyOutput');
-  if (outEl) outEl.scrollTop = outEl.scrollHeight;
+  if (outEl) {
+    outEl._lastRawAnsiText = cached?.error && !cached?.text
+      ? cached.error
+      : (cached?.text || (cached?.loading ? 'Connecting to managed agent terminal…' : 'Waiting for terminal output…'));
+    outEl.scrollTop = outEl.scrollHeight;
+  }
 
   const newInput = document.getElementById('ptyInput');
   if (newInput && prevInputVal) {
@@ -2666,6 +2875,10 @@ async function fetchManagedRunOutput(run, force = false) {
 }
 
 async function sendManagedRunInput(runId, rawText) {
+  if (state.readOnly) {
+    showToast('Read-only mode — terminal input disabled', true);
+    return;
+  }
   const clean = String(rawText ?? '');
   if (!runId || !clean.trim()) {
     document.getElementById('ptyInput')?.focus();
@@ -2700,6 +2913,10 @@ async function sendManagedRunInput(runId, rawText) {
 }
 
 async function runLifecycleAction(runId, action) {
+  if (state.readOnly) {
+    showToast('Read-only mode — action disabled', true);
+    return;
+  }
   if (!runId || !action || state._runActionInFlight.has(runId)) return;
   state._runActionInFlight.add(runId);
   const selNow = (state.snapshot?.agents || []).find((a) => a.id === state.selectedAgentId) || null;
@@ -2745,6 +2962,144 @@ async function runLifecycleAction(runId, action) {
     if (state.viewMode === 'fleet' && state.fleetView === 'topology') {
       renderFleetTopology(state.snapshot || { agents: [], conflicts: [], analytics: {} });
     }
+  }
+}
+
+function refreshRunViewsAfterMetaChange(runId) {
+  const selNow = (state.snapshot?.agents || []).find((a) => a.id === state.selectedAgentId) || null;
+  if (state.drawerOpen && state.activeTab === 'log' && selNow) {
+    const runNow = getManagedRunForAgent(selNow.id);
+    if (runNow && (!runId || runNow.id === runId)) renderManagedTerminal(runNow);
+  }
+  if (state.viewMode === 'fleet' && state.fleetView === 'topology') {
+    renderFleetTopology(state.snapshot || { agents: [], conflicts: [], analytics: {} });
+  }
+}
+
+async function createRunPR(runId) {
+  if (state.readOnly) {
+    showToast('Read-only mode — creating PRs is disabled', true);
+    return;
+  }
+  if (!runId || state._runActionInFlight.has(runId)) return;
+  state._runActionInFlight.add(runId);
+  refreshRunViewsAfterMetaChange(runId);
+  try {
+    const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/pr`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    let data = {};
+    try { data = await res.json(); } catch (_) {}
+    const prUrl = data?.pr_url || data?.url || '';
+    const ghCmd = data?.command || data?.gh_command || data?.suggested_command || '';
+    if (prUrl) {
+      state.runPRUrls.set(runId, prUrl);
+      await copyText(prUrl);
+      showToast(`PR created & copied: ${prUrl}`);
+      return;
+    }
+    if (ghCmd) {
+      await copyText(ghCmd);
+      showToast(`Copied gh command: ${ghCmd}`);
+      return;
+    }
+    if (!res.ok || data?.ok === false) {
+      throw new Error(data?.error || data?.message || `HTTP ${res.status}`);
+    }
+    showToast(data?.message || 'Pull request created');
+  } catch (err) {
+    showToast(`Create PR failed: ${err.message}`, true);
+  } finally {
+    state._runActionInFlight.delete(runId);
+    refreshRunViewsAfterMetaChange(runId);
+  }
+}
+
+async function checkRunCI(runId) {
+  if (!runId || state._runActionInFlight.has(runId)) return;
+  state._runActionInFlight.add(runId);
+  refreshRunViewsAfterMetaChange(runId);
+  try {
+    const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/ci`);
+    let data = {};
+    try { data = await res.json(); } catch (_) {}
+    if (!res.ok && !data?.status && !data?.checks) {
+      throw new Error(data?.error || data?.message || `HTTP ${res.status}`);
+    }
+    const rawStatus = String(data?.status || data?.state || '').toLowerCase().trim();
+    const checks = Array.isArray(data?.checks) ? data.checks : [];
+    const failedCount = Number(data?.failed ?? checks.filter((c) => /fail|err|cancel/i.test(String(c?.status || c?.conclusion || c?.state || ''))).length) || 0;
+    const passedCount = Number(data?.passed ?? checks.filter((c) => /pass|succ|ok/i.test(String(c?.status || c?.conclusion || c?.state || ''))).length) || 0;
+    const totalCount = Number(data?.total ?? checks.length) || 0;
+    const normState = (rawStatus === 'failing' || rawStatus === 'failed' || rawStatus === 'failure' || failedCount > 0)
+      ? 'failing'
+      : ((rawStatus === 'passing' || rawStatus === 'passed' || rawStatus === 'success')
+        ? 'passing'
+        : ((rawStatus === 'pending' || rawStatus === 'running') ? 'pending' : 'unavailable'));
+
+    let summary = data?.summary || data?.message || '';
+    if (!summary) {
+      if (normState === 'passing') summary = totalCount ? `CI passing (${passedCount}/${totalCount})` : 'CI checks passing';
+      else if (normState === 'failing') summary = failedCount ? `CI failing (${failedCount} failed)` : 'CI checks failing';
+      else if (normState === 'pending') summary = 'CI checks running';
+      else summary = 'CI checks unavailable';
+    }
+    state.runCIStatus.set(runId, { state: normState, summary, checks });
+    if (normState === 'failing') {
+      showToast(`${summary} — click Fix CI to spawn repair agent`, true);
+    } else {
+      showToast(summary);
+    }
+  } catch (err) {
+    state.runCIStatus.set(runId, { state: 'unavailable', summary: `CI unavailable: ${err.message}`, checks: [] });
+    showToast(`CI check unavailable: ${err.message}`, true);
+  } finally {
+    state._runActionInFlight.delete(runId);
+    refreshRunViewsAfterMetaChange(runId);
+  }
+}
+
+async function fixRunCI(runId) {
+  if (state.readOnly) {
+    showToast('Read-only mode — Fix CI is disabled', true);
+    return;
+  }
+  if (!runId || state._runActionInFlight.has(runId)) return;
+  state._runActionInFlight.add(runId);
+  refreshRunViewsAfterMetaChange(runId);
+  try {
+    const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/fix-ci`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    let data = {};
+    try { data = await res.json(); } catch (_) {}
+    if (!res.ok || data?.ok === false) {
+      throw new Error(data?.error || data?.message || `HTTP ${res.status}`);
+    }
+    const targetAgentId = data?.agent_id || data?.run?.agent_id || data?.fix_run?.agent_id || '';
+    await Promise.all([fetchManagedRuns(true), state.replayMode ? Promise.resolve() : fetchInitialSnapshot()]);
+    if (targetAgentId) {
+      if (state.viewMode === 'fleet') setViewMode('3d');
+      const existsInSnap = (state.snapshot?.agents || []).some((a) => a.id === targetAgentId);
+      if (existsInSnap) {
+        selectAndFocus(targetAgentId, { openDrawer: true });
+      } else {
+        state.selectedAgentId = targetAgentId;
+        office3D.setSelected(targetAgentId);
+        if (!state.drawerOpen) setDrawerOpen(true);
+      }
+      setInspectorTab('log');
+    }
+    showToast(data?.message || 'Spawned CI auto-fix agent in worktree');
+  } catch (err) {
+    showToast(`Fix CI failed: ${err.message}`, true);
+  } finally {
+    state._runActionInFlight.delete(runId);
+    refreshRunViewsAfterMetaChange(runId);
   }
 }
 
@@ -3092,15 +3447,21 @@ function getPaletteQuickActions() {
   const curOrbit = office3D.autoOrbit ? 'On' : 'Off';
   const curView = state.viewMode === 'fleet' ? 'Fleet Matrix' : '3D Studio';
   const curReplay = state.replayMode ? 'Active' : 'Live';
-  return [
-    { id: 'act:spawn', title: 'Spawn Worktree-Isolated Agent', sub: 'Launch a parallel coding agent in an isolated git worktree · Key Shift+N', tag: 'SPAWN', search: 'spawn launch parallel agent worktree isolated terminal claude codex gemini aider opencode shift n', run: () => openSpawnModal(document.activeElement) },
+  const allActions = [
+    ...(state.readOnly ? [] : [
+      { id: 'act:spawn', title: 'Spawn Worktree-Isolated Agent', sub: 'Launch a parallel coding agent in an isolated git worktree · Key Shift+N', tag: 'SPAWN', search: 'spawn launch parallel agent worktree isolated terminal claude codex gemini aider opencode shift n', run: () => openSpawnModal(document.activeElement) },
+      { id: 'act:playbooks', title: 'Open Swarm Playbooks (P)', sub: 'Launch parallel review squads or multi-stage agent DAG pipelines · Key P', tag: 'SWARM', search: 'swarm playbooks parallel squad pipeline dag multi agent template launch p', run: () => openPlaybooksModal(document.activeElement) },
+    ]),
     { id: 'act:view-fleet', title: 'Toggle Fleet Matrix (100+ Agents)', sub: `Current: ${curView} · Switch between 3D Studio & Spatial Fleet Matrix · Key G / Tab`, tag: 'VIEW', search: 'toggle fleet matrix 100 agents spatial swarm grid 3d studio g tab', run: () => setViewMode(state.viewMode === 'fleet' ? '3d' : 'fleet') },
     { id: 'act:replay', title: 'Session Replay Scrubber (Y)', sub: `Current: ${curReplay} · Scrub recorded fleet history timelapse · Key Y`, tag: 'OPS', search: 'session replay timelapse scrubber history playback timeline y', run: () => toggleReplayMode() },
     { id: 'act:ops-alerts', title: 'Alerts & Spend Guardrails (A)', sub: 'Inspect stuck-loop alerts, budget caps & desktop notifications · Key A', tag: 'OPS', search: 'alerts spend guardrails budget stuck loop notifications ops a', run: () => openOpsModal('alerts', document.activeElement) },
     { id: 'act:ops-analytics', title: 'Cost Analytics (Model & Repo)', sub: 'Breakdown of spend by model, repo, cache hit rate & connected nodes', tag: 'OPS', search: 'cost analytics spend model repo cache hit nodes breakdown', run: () => openOpsModal('analytics', document.activeElement) },
     { id: 'act:ops-otlp', title: 'OTLP Traces & Remote Relay', sub: 'OpenTelemetry OTLP endpoints, install-hooks CLI & remote devbox relay', tag: 'OPS', search: 'otlp traces remote relay install hooks opentelemetry telemetry ssh', run: () => openOpsModal('otlp', document.activeElement) },
-    { id: 'act:demo-9', title: 'Demo: 9-Agent Studio', sub: 'Launch 9-agent architectural studio simulation (5 leads + 4 subs)', tag: 'DEMO', search: 'demo studio 9 agent simulate sample fleet', run: () => startDemoScale(9) },
-    { id: 'act:demo-100', title: 'Demo: 100-Agent Parallel Swarm', sub: 'Launch 100-agent parallel swarm stress demo across studio bays', tag: 'DEMO', search: 'demo swarm 100 agents parallel stress scale fleet', run: () => startDemoScale(100) },
+    { id: 'act:ops-automation', title: 'Event Automation Rules (IFTTT)', sub: 'Configure webhooks, shell commands & alerts triggered on agent events', tag: 'OPS', search: 'automation rules ifttt webhook trigger command notify event ops', run: () => openOpsModal('automation', document.activeElement) },
+    ...(state.readOnly ? [] : [
+      { id: 'act:demo-9', title: 'Demo: 9-Agent Studio', sub: 'Launch 9-agent architectural studio simulation (5 leads + 4 subs)', tag: 'DEMO', search: 'demo studio 9 agent simulate sample fleet', run: () => startDemoScale(9) },
+      { id: 'act:demo-100', title: 'Demo: 100-Agent Parallel Swarm', sub: 'Launch 100-agent parallel swarm stress demo across studio bays', tag: 'DEMO', search: 'demo swarm 100 agents parallel stress scale fleet', run: () => startDemoScale(100) },
+    ]),
     { id: 'act:cam-overview', title: 'Camera: Overview (Campus)', sub: 'Full 3D campus overview · Key 1', tag: 'CAM', search: 'camera overview campus 1', run: () => jumpToPreset('overview') },
     { id: 'act:cam-desks', title: 'Camera: Studio Coding Desks', sub: 'Lead engineering desks · Key 2', tag: 'CAM', search: 'camera studio desks coding 2', run: () => jumpToPreset('desks') },
     { id: 'act:cam-pods', title: 'Camera: Subagent Pod Lab', sub: 'Micro-drone pod bay · Key 6', tag: 'CAM', search: 'camera pod lab subagent 6', run: () => jumpToPreset('pods') },
@@ -3122,8 +3483,11 @@ function getPaletteQuickActions() {
     { id: 'act:theme', title: `Toggle Theme (Current: ${curTheme})`, sub: 'Cycle Day / Night / Sunset · Key L', tag: 'ACTION', search: 'toggle theme mood day night sunset lighting l', run: () => toggleStudioTheme() },
     { id: 'act:audio', title: `Toggle Studio Audio (Currently: ${curAudio})`, sub: 'Studio foley, chimes & koi ambience · Key M', tag: 'ACTION', search: 'toggle audio sound mute ambience m', run: () => { sound.toggle(); syncAudioUI(); } },
     { id: 'act:hide-idle', title: `Toggle Hide Idle Subs (Currently: ${curIdle})`, sub: 'Declutter idle subagents from stage & roster · Key H', tag: 'ACTION', search: 'toggle hide idle subagents subs crowd hygiene h', run: () => setHideIdleSubs(!state.hideIdleSubs) },
-    { id: 'act:prune', title: 'Prune Idle Subagents', sub: 'Archive idle subagents via POST /api/prune-idle', tag: 'ACTION', search: 'prune idle subagents clean archive', run: () => pruneIdleSubagents() },
+    ...(state.readOnly ? [] : [
+      { id: 'act:prune', title: 'Prune Idle Subagents', sub: 'Archive idle subagents via POST /api/prune-idle', tag: 'ACTION', search: 'prune idle subagents clean archive', run: () => pruneIdleSubagents() },
+    ]),
   ];
+  return state.readOnly ? allActions.filter((a) => a.id !== 'act:demo') : allActions;
 }
 
 function buildCommandPaletteItems(query) {
@@ -3874,6 +4238,10 @@ function getDefaultSpawnRepoPath() {
 }
 
 function openSpawnModal(opener = null) {
+  if (state.readOnly) {
+    showToast('Read-only mode — spawning agents is disabled', true);
+    return;
+  }
   if (!els.spawnModal) return;
   setMorePopoverOpen(false);
   if (els.shortcutsPopover && !els.shortcutsPopover.classList.contains('hidden')) {
@@ -3910,6 +4278,10 @@ function closeSpawnModal(restoreFocus = true) {
 
 async function submitSpawnAgent(e) {
   e?.preventDefault?.();
+  if (state.readOnly) {
+    showToast('Read-only mode — spawning agents is disabled', true);
+    return;
+  }
   if (state.spawnInFlight) return;
   const agentKind = String(els.spawnKind?.value || 'claude').trim();
   const repoPath = String(els.spawnRepo?.value || '').trim();
@@ -3917,6 +4289,7 @@ async function submitSpawnAgent(e) {
   const model = String(els.spawnModel?.value || '').trim();
   const prompt = String(els.spawnPrompt?.value || '').trim();
   const useWorktree = Boolean(els.spawnWorktree?.checked);
+  const usePTY = Boolean(els.spawnUsePTY?.checked);
 
   if (!repoPath) {
     if (els.spawnResult) {
@@ -3948,6 +4321,7 @@ async function submitSpawnAgent(e) {
         branch_name: branchName,
         model,
         use_worktree: useWorktree,
+        use_pty: usePTY,
       }),
     });
     let data = {};
@@ -3992,6 +4366,282 @@ async function submitSpawnAgent(e) {
       els.spawnSubmitBtn.disabled = false;
       els.spawnSubmitBtn.textContent = 'Launch Agent';
     }
+  }
+}
+
+// --- Swarm Playbooks Modal (Parallel Squads & Sequential DAG Pipelines · Key P) ---
+
+function stopPlaybooksPolling() {
+  if (state._playbooksPollTimer) {
+    clearTimeout(state._playbooksPollTimer);
+    state._playbooksPollTimer = null;
+  }
+}
+
+function schedulePlaybooksPoll() {
+  stopPlaybooksPolling();
+  if (!state.playbooksModalOpen) return;
+  state._playbooksPollTimer = setTimeout(async () => {
+    state._playbooksPollTimer = null;
+    if (!state.playbooksModalOpen) return;
+    await fetchPlaybookRuns();
+    schedulePlaybooksPoll();
+  }, 2500);
+}
+
+function openPlaybooksModal(opener = null) {
+  if (!els.playbooksModal) return;
+  setMorePopoverOpen(false);
+  if (els.shortcutsPopover && !els.shortcutsPopover.classList.contains('hidden')) {
+    els.shortcutsPopover.classList.add('hidden');
+    els.shortcutsBtn?.setAttribute('aria-expanded', 'false');
+  }
+  state.playbooksModalOpener = opener || document.activeElement;
+  state.playbooksModalOpen = true;
+  if (els.pbRepo && !els.pbRepo.value.trim()) {
+    const fallbackRepo = getDefaultSpawnRepoPath();
+    if (fallbackRepo) els.pbRepo.value = fallbackRepo;
+  }
+  if (els.pbLaunchStatus) {
+    els.pbLaunchStatus.textContent = '';
+    els.pbLaunchStatus.classList.remove('error');
+  }
+  els.playbooksModal.classList.remove('hidden');
+  renderPlaybookTemplates();
+  renderPlaybookRuns();
+  Promise.all([fetchPlaybookTemplates(), fetchPlaybookRuns()]).then(() => {
+    if (state.playbooksModalOpen) schedulePlaybooksPoll();
+  });
+  if (els.pbRepo && !els.pbRepo.value.trim()) {
+    els.pbRepo.focus();
+  } else {
+    els.pbGoal?.focus();
+  }
+}
+
+function closePlaybooksModal(restoreFocus = true) {
+  if (!els.playbooksModal) return;
+  state.playbooksModalOpen = false;
+  stopPlaybooksPolling();
+  els.playbooksModal.classList.add('hidden');
+  if (restoreFocus && state.playbooksModalOpener && state.playbooksModalOpener.offsetParent !== null && typeof state.playbooksModalOpener.focus === 'function') {
+    state.playbooksModalOpener.focus();
+  }
+  state.playbooksModalOpener = null;
+}
+
+async function fetchPlaybookTemplates() {
+  try {
+    const res = await fetch('/api/playbooks');
+    if (!res.ok) return;
+    const data = await res.json();
+    const list = Array.isArray(data)
+      ? data
+      : (Array.isArray(data?.playbooks) ? data.playbooks : (Array.isArray(data?.templates) ? data.templates : []));
+    state.playbookTemplates = list.filter(Boolean);
+    renderPlaybookTemplates();
+  } catch (_) {}
+}
+
+async function fetchPlaybookRuns() {
+  try {
+    const res = await fetch('/api/playbooks/runs');
+    if (!res.ok) return;
+    const data = await res.json();
+    const list = Array.isArray(data)
+      ? data
+      : (Array.isArray(data?.runs) ? data.runs : (Array.isArray(data?.executions) ? data.executions : []));
+    state.playbookRuns = list.filter(Boolean);
+    renderPlaybookRuns();
+  } catch (_) {}
+}
+
+function renderPlaybookTemplates() {
+  if (!els.pbTemplatesList) return;
+  const templates = state.playbookTemplates || [];
+  if (!templates.length) {
+    els.pbTemplatesList.innerHTML = `<div class="muted-empty" style="grid-column: 1 / -1;">Loading Swarm Playbook templates…</div>`;
+    return;
+  }
+
+  els.pbTemplatesList.innerHTML = templates.map((t) => {
+    const rawMode = String(t.mode || 'parallel').toLowerCase();
+    const isPipeline = rawMode === 'pipeline' || rawMode === 'sequential' || rawMode === 'dag';
+    const modeLabel = isPipeline ? 'PIPELINE' : 'PARALLEL';
+    const modeKey = isPipeline ? 'pipeline' : 'parallel';
+    const steps = Array.isArray(t.steps) ? t.steps : [];
+    const sep = isPipeline ? '→' : '∥';
+    const chainHtml = steps.length
+      ? `<div class="pb-steps-chain">${steps.map((s, idx) => {
+          const label = s?.name || s?.role || s?.id || `Step ${idx + 1}`;
+          return `${idx > 0 ? `<span class="pb-chain-sep" aria-hidden="true">${sep}</span>` : ''}<span class="pb-chain-node">${esc(label)}</span>`;
+        }).join('')}</div>`
+      : '';
+    return `
+      <article class="pb-template-card">
+        <div class="pb-tpl-head">
+          <div class="pb-tpl-name">${esc(t.name || t.id)}</div>
+          <span class="pb-mode-badge" data-mode="${esc(modeKey)}">${esc(modeLabel)}</span>
+        </div>
+        ${t.description ? `<div class="pb-tpl-desc">${esc(t.description)}</div>` : ''}
+        ${chainHtml}
+        <div class="pb-tpl-foot">
+          <span class="pb-tpl-meta">${steps.length} agent step${steps.length === 1 ? '' : 's'}</span>
+          <button type="button" class="btn btn-primary pb-launch-btn" data-launch-playbook="${esc(t.id)}"${state._playbookLaunchInFlight ? ' disabled' : ''}>Launch</button>
+        </div>
+      </article>
+    `;
+  }).join('');
+}
+
+function renderPlaybookRuns() {
+  if (!els.pbRunsList) return;
+  const runs = state.playbookRuns || [];
+  if (!runs.length) {
+    els.pbRunsList.innerHTML = `<div class="muted-empty">No playbook executions yet. Enter a repository + goal above and launch any squad or DAG pipeline.</div>`;
+    return;
+  }
+
+  els.pbRunsList.innerHTML = runs.slice(0, 20).map((ex) => {
+    const rawStatus = String(ex.status || 'running').toLowerCase();
+    const isRunning = rawStatus === 'running' || rawStatus === 'pending';
+    const rawMode = String(ex.mode || 'parallel').toLowerCase();
+    const modeKey = (rawMode === 'pipeline' || rawMode === 'sequential' || rawMode === 'dag') ? 'pipeline' : 'parallel';
+    const modeLabel = modeKey === 'pipeline' ? 'PIPELINE' : 'PARALLEL';
+    const title = ex.playbook_name || ex.name || ex.playbook_id || ex.id;
+    const steps = Array.isArray(ex.steps) ? ex.steps : [];
+    const cancelling = state._playbookCancelInFlight.has(ex.id);
+    const stepsHtml = steps.map((s, idx) => {
+      const sst = String(s?.status || 'pending').toLowerCase();
+      const label = s?.name || s?.role || s?.id || `Step ${idx + 1}`;
+      const aid = s?.agent_id || '';
+      if (aid) {
+        return `<button type="button" class="pb-step-pill is-clickable" data-select-agent="${esc(aid)}" data-step-status="${esc(sst)}" title="Inspect ${esc(label)} (${esc(sst)})"><span class="pb-step-dot" aria-hidden="true"></span><span>${esc(label)}</span><span>· ${esc(sst)}</span></button>`;
+      }
+      return `<span class="pb-step-pill" data-step-status="${esc(sst)}" title="${esc(s?.error || sst)}"><span class="pb-step-dot" aria-hidden="true"></span><span>${esc(label)}</span><span>· ${esc(sst)}</span></span>`;
+    }).join('');
+
+    const cancelBtn = isRunning
+      ? `<button type="button" class="pty-action-btn danger pb-cancel-btn" data-cancel-playbook="${esc(ex.id)}"${cancelling ? ' disabled' : ''}>Cancel</button>`
+      : '';
+
+    return `
+      <article class="pb-run-card">
+        <div class="pb-run-head">
+          <div class="pb-run-title-wrap">
+            <span class="pb-run-title" title="${esc(title)}">${esc(title)}</span>
+            <span class="pb-mode-badge" data-mode="${esc(modeKey)}">${esc(modeLabel)}</span>
+            <span class="pty-status-pill" data-status="${esc(rawStatus)}">${esc(rawStatus)}</span>
+          </div>
+          <div class="pb-run-right">
+            ${ex.started_at ? `<span class="pb-run-meta">${esc(timeAgo(ex.started_at))}</span>` : ''}
+            ${cancelBtn}
+          </div>
+        </div>
+        ${ex.goal ? `<div class="pb-run-goal" title="${esc(ex.goal)}">${esc(ex.goal)}</div>` : ''}
+        ${stepsHtml ? `<div class="pb-run-steps">${stepsHtml}</div>` : ''}
+      </article>
+    `;
+  }).join('');
+}
+
+async function launchPlaybook(templateId) {
+  if (state.readOnly) {
+    showToast('Read-only mode — launching playbooks is disabled', true);
+    return;
+  }
+  if (!templateId || state._playbookLaunchInFlight) return;
+  const repoPath = String(els.pbRepo?.value || '').trim();
+  const goal = String(els.pbGoal?.value || '').trim();
+  const agentOverride = String(els.pbAgentOverride?.value || '').trim();
+
+  if (!repoPath) {
+    if (els.pbLaunchStatus) {
+      els.pbLaunchStatus.classList.add('error');
+      els.pbLaunchStatus.textContent = '✕ Repository path is required to launch a playbook';
+    }
+    els.pbRepo?.focus();
+    return;
+  }
+
+  state._playbookLaunchInFlight = true;
+  renderPlaybookTemplates();
+  if (els.pbLaunchStatus) {
+    els.pbLaunchStatus.classList.remove('error');
+    els.pbLaunchStatus.textContent = 'Launching Swarm Playbook agents…';
+  }
+
+  try {
+    const res = await fetch('/api/playbooks/launch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        playbook_id: templateId,
+        template_id: templateId,
+        repo_path: repoPath,
+        goal,
+        prompt: goal,
+        agent_kind: agentOverride,
+        agent_override: agentOverride,
+      }),
+    });
+    let data = {};
+    try { data = await res.json(); } catch (_) {}
+    if (!res.ok || data?.ok === false) {
+      throw new Error(data?.error || data?.message || `HTTP ${res.status}`);
+    }
+    if (els.pbLaunchStatus) {
+      els.pbLaunchStatus.classList.remove('error');
+      els.pbLaunchStatus.textContent = `✓ Launched playbook "${data?.playbook_name || data?.name || templateId}"`;
+    }
+    showToast(`Launched Swarm Playbook: ${data?.playbook_name || data?.name || templateId}`);
+    await Promise.all([
+      fetchPlaybookRuns(),
+      fetchManagedRuns(true),
+      state.replayMode ? Promise.resolve() : fetchInitialSnapshot(),
+    ]);
+  } catch (err) {
+    if (els.pbLaunchStatus) {
+      els.pbLaunchStatus.classList.add('error');
+      els.pbLaunchStatus.textContent = `✕ ${err.message}`;
+    }
+    showToast(`Playbook launch failed: ${err.message}`, true);
+  } finally {
+    state._playbookLaunchInFlight = false;
+    renderPlaybookTemplates();
+  }
+}
+
+async function cancelPlaybookRun(runId) {
+  if (state.readOnly) {
+    showToast('Read-only mode — cancelling playbooks is disabled', true);
+    return;
+  }
+  if (!runId || state._playbookCancelInFlight.has(runId)) return;
+  state._playbookCancelInFlight.add(runId);
+  renderPlaybookRuns();
+  try {
+    const res = await fetch(`/api/playbooks/runs/${encodeURIComponent(runId)}/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    let data = {};
+    try { data = await res.json(); } catch (_) {}
+    if (!res.ok || data?.ok === false) {
+      throw new Error(data?.error || data?.message || `HTTP ${res.status}`);
+    }
+    showToast(data?.message || 'Cancelled playbook execution');
+    await Promise.all([
+      fetchPlaybookRuns(),
+      fetchManagedRuns(true),
+      state.replayMode ? Promise.resolve() : fetchInitialSnapshot(),
+    ]);
+  } catch (err) {
+    showToast(`Cancel playbook failed: ${err.message}`, true);
+  } finally {
+    state._playbookCancelInFlight.delete(runId);
+    renderPlaybookRuns();
   }
 }
 
@@ -4714,6 +5364,10 @@ async function fetchGuardrails() {
 }
 
 async function saveGuardrails() {
+  if (state.readOnly) {
+    showToast('Read-only mode — guardrails cannot be modified', true);
+    return;
+  }
   if (!els.grSaveBtn) return;
   const autoLoop = Boolean(els.grAutoStopLoop?.checked);
   const autoBudget = Boolean(els.grAutoStopBudget?.checked);
@@ -4766,6 +5420,7 @@ function setOpsTab(requestedTab) {
     ['otlp', 'ingest', 'relay', 'connect', 'integrations', 'setup', 'hooks', 'telemetry'],
     ['alerts', 'guardrails'],
     ['analytics', 'costs', 'spend'],
+    ['automation', 'rules', 'webhooks', 'ifttt'],
   ];
   let match = tabs.find((b) => getOpsTabKey(b).toLowerCase() === target);
   if (!match) {
@@ -5247,7 +5902,184 @@ function renderOpsModal(snap) {
   const s = snap || state.snapshot || {};
   renderOpsAlerts(s);
   renderOpsAnalytics(s);
+  renderAutomationTab();
   syncOsNotifyUI();
+}
+
+// --- Event Automation Rules Tab (#opsModal -> Automation) ---
+
+async function fetchAutomation() {
+  try {
+    const [rulesRes, eventsRes] = await Promise.all([
+      fetch('/api/automation/rules').catch(() => null),
+      fetch('/api/automation/events').catch(() => null),
+    ]);
+    if (rulesRes && rulesRes.ok) {
+      const data = await rulesRes.json();
+      const list = Array.isArray(data) ? data : (Array.isArray(data?.rules) ? data.rules : []);
+      state.automationRules = list.filter(Boolean);
+    }
+    if (eventsRes && eventsRes.ok) {
+      const data = await eventsRes.json();
+      const list = Array.isArray(data) ? data : (Array.isArray(data?.events) ? data.events : []);
+      state.automationEvents = list.filter(Boolean);
+    }
+    renderAutomationTab();
+  } catch (_) {}
+}
+
+function renderAutomationTab() {
+  const rules = state.automationRules || [];
+  const events = state.automationEvents || [];
+  if (els.opsAutoCount) els.opsAutoCount.textContent = String(rules.length);
+
+  if (els.autoRulesList) {
+    if (!rules.length) {
+      els.autoRulesList.innerHTML = `<div class="muted-empty">No event automation rules configured yet. Add a webhook, command, or notify rule below.</div>`;
+    } else {
+      els.autoRulesList.innerHTML = rules.map((r) => {
+        const enabled = r.enabled !== false;
+        const trigger = r.trigger || r.event || 'on_error';
+        const action = r.action || r.action_type || 'webhook';
+        const target = r.target || r.url || r.command || '';
+        return `
+          <div class="auto-rule-row${enabled ? '' : ' is-disabled'}">
+            <div class="auto-rule-left">
+              <input type="checkbox" class="auto-rule-toggle" data-toggle-auto-rule="${esc(r.id)}"${enabled ? ' checked' : ''}${state.readOnly ? ' disabled' : ''} aria-label="Toggle rule ${esc(r.name || r.id)}" />
+              <div class="auto-rule-main">
+                <div class="auto-rule-name">${esc(r.name || r.id)}</div>
+                <div class="auto-rule-meta">
+                  <span class="auto-pill trigger">${esc(trigger)}</span>
+                  <span class="auto-pill action">${esc(action)}</span>
+                  ${target ? `<span class="auto-rule-target" title="${esc(target)}">${esc(target)}</span>` : ''}
+                </div>
+              </div>
+            </div>
+            <button type="button" class="pty-action-btn danger auto-rule-del" data-delete-auto-rule="${esc(r.id)}" title="Delete automation rule">Delete</button>
+          </div>
+        `;
+      }).join('');
+    }
+  }
+
+  if (els.autoEventsList) {
+    if (!events.length) {
+      els.autoEventsList.innerHTML = `<div class="muted-empty">No automation rules have fired yet.</div>`;
+    } else {
+      els.autoEventsList.innerHTML = events.slice(0, 30).map((ev) => {
+        const ok = ev.ok !== false && !ev.error && String(ev.status || '').toLowerCase() !== 'error' && String(ev.status || '').toLowerCase() !== 'failed';
+        const statusLabel = ok ? 'OK' : 'ERR';
+        const ruleName = ev.rule_name || ev.rule_id || 'Rule';
+        const trigger = ev.trigger || ev.event || '';
+        const detail = ev.error || ev.detail || ev.summary || ev.message || ev.agent_name || '';
+        const ts = ev.timestamp || ev.triggered_at || ev.time || '';
+        const textParts = [ruleName, trigger ? `(${trigger})` : '', detail ? `· ${detail}` : ''].filter(Boolean).join(' ');
+        return `
+          <div class="auto-event-row">
+            <div class="auto-event-main">
+              <span class="auto-event-status${ok ? '' : ' is-err'}">${esc(statusLabel)}</span>
+              <span class="auto-event-text" title="${esc(textParts)}">${esc(textParts)}</span>
+            </div>
+            ${ts ? `<span class="auto-event-ts">${esc(timeAgo(ts) || formatClockTime(ts))}</span>` : ''}
+          </div>
+        `;
+      }).join('');
+    }
+  }
+}
+
+async function addAutomationRule() {
+  if (state.readOnly) {
+    showToast('Read-only mode — automation rules cannot be modified', true);
+    return;
+  }
+  if (state._autoInFlight) return;
+  const name = String(els.autoRuleName?.value || '').trim();
+  const trigger = String(els.autoRuleTrigger?.value || 'on_error').trim();
+  const action = String(els.autoRuleAction?.value || 'webhook').trim();
+  const target = String(els.autoRuleTarget?.value || '').trim();
+
+  if (!name) {
+    if (els.autoRuleStatus) {
+      els.autoRuleStatus.classList.add('error');
+      els.autoRuleStatus.textContent = '✕ Rule name is required';
+    }
+    els.autoRuleName?.focus();
+    return;
+  }
+  if (action !== 'notify' && !target) {
+    if (els.autoRuleStatus) {
+      els.autoRuleStatus.classList.add('error');
+      els.autoRuleStatus.textContent = action === 'webhook' ? '✕ Webhook URL is required' : '✕ Shell command is required';
+    }
+    els.autoRuleTarget?.focus();
+    return;
+  }
+
+  state._autoInFlight = true;
+  if (els.autoRuleAddBtn) els.autoRuleAddBtn.disabled = true;
+  try {
+    const res = await fetch('/api/automation/rules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, trigger, action, target, enabled: true }),
+    });
+    let data = {};
+    try { data = await res.json(); } catch (_) {}
+    if (!res.ok || data?.ok === false) {
+      throw new Error(data?.error || data?.message || `HTTP ${res.status}`);
+    }
+    if (els.autoRuleName) els.autoRuleName.value = '';
+    if (els.autoRuleTarget) els.autoRuleTarget.value = '';
+    if (els.autoRuleStatus) {
+      els.autoRuleStatus.classList.remove('error');
+      els.autoRuleStatus.textContent = `✓ Added rule "${name}"`;
+    }
+    showToast(`Added automation rule: ${name}`);
+    await fetchAutomation();
+  } catch (err) {
+    if (els.autoRuleStatus) {
+      els.autoRuleStatus.classList.add('error');
+      els.autoRuleStatus.textContent = `✕ ${err.message}`;
+    }
+    showToast(`Add rule failed: ${err.message}`, true);
+  } finally {
+    state._autoInFlight = false;
+    if (els.autoRuleAddBtn) els.autoRuleAddBtn.disabled = false;
+  }
+}
+
+async function toggleAutomationRule(ruleId, enabled) {
+  if (state.readOnly || !ruleId) return;
+  const existing = (state.automationRules || []).find((r) => r.id === ruleId);
+  if (!existing) return;
+  try {
+    const res = await fetch('/api/automation/rules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...existing, enabled: Boolean(enabled) }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    await fetchAutomation();
+    showToast(`${existing.name || 'Rule'} ${enabled ? 'enabled' : 'disabled'}`);
+  } catch (err) {
+    showToast(`Toggle rule failed: ${err.message}`, true);
+    await fetchAutomation();
+  }
+}
+
+async function deleteAutomationRule(ruleId) {
+  if (state.readOnly || !ruleId) return;
+  try {
+    const res = await fetch(`/api/automation/rules/${encodeURIComponent(ruleId)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    showToast('Deleted automation rule');
+    await fetchAutomation();
+  } catch (err) {
+    showToast(`Delete rule failed: ${err.message}`, true);
+  }
 }
 
 function openOpsModal(tab = 'alerts', opener = null) {
@@ -5263,9 +6095,14 @@ function openOpsModal(tab = 'alerts', opener = null) {
     els.grStatus.textContent = '';
     els.grStatus.classList.remove('error');
   }
+  if (els.autoRuleStatus) {
+    els.autoRuleStatus.textContent = '';
+    els.autoRuleStatus.classList.remove('error');
+  }
   populateOpsSnippets();
   fetchGuardrails();
   fetchSpendDigest(true);
+  fetchAutomation();
   renderOpsModal(state.snapshot);
   setOpsTab(tab);
   els.opsModal.classList.remove('hidden');
@@ -5383,11 +6220,32 @@ function bindUI() {
     btn.addEventListener('click', () => {
       const tabKey = getOpsTabKey(btn);
       setOpsTab(tabKey);
-      if (String(tabKey).toLowerCase() === 'analytics') fetchSpendDigest(false);
+      const low = String(tabKey).toLowerCase();
+      if (low === 'analytics') fetchSpendDigest(false);
+      else if (low === 'automation') fetchAutomation();
     });
   });
   els.grSaveBtn?.addEventListener('click', saveGuardrails);
   els.grNotifyBtn?.addEventListener('click', toggleOsNotifications);
+  els.autoRuleAddBtn?.addEventListener('click', addAutomationRule);
+  els.autoRuleTarget?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      addAutomationRule();
+    }
+  });
+  els.autoRulesList?.addEventListener('change', (e) => {
+    const chk = e.target.closest('[data-toggle-auto-rule]');
+    if (chk && chk.dataset.toggleAutoRule) {
+      toggleAutomationRule(chk.dataset.toggleAutoRule, chk.checked);
+    }
+  });
+  els.autoRulesList?.addEventListener('click', (e) => {
+    const delBtn = e.target.closest('[data-delete-auto-rule]');
+    if (delBtn && delBtn.dataset.deleteAutoRule) {
+      deleteAutomationRule(delBtn.dataset.deleteAutoRule);
+    }
+  });
   els.opsAlertsList?.addEventListener('click', (e) => {
     const selBtn = e.target.closest('[data-select-agent]');
     if (!selBtn || !selBtn.dataset.selectAgent) return;
@@ -5405,6 +6263,33 @@ function bindUI() {
 
   els.spawnAgentBtn?.addEventListener('click', () => openSpawnModal(els.spawnAgentBtn));
   els.fleetSpawnBtn?.addEventListener('click', () => openSpawnModal(els.fleetSpawnBtn));
+  els.playbooksBtn?.addEventListener('click', () => openPlaybooksModal(els.playbooksBtn));
+  els.fleetPlaybooksBtn?.addEventListener('click', () => openPlaybooksModal(els.fleetPlaybooksBtn));
+  els.closePlaybooksModal?.addEventListener('click', () => closePlaybooksModal(true));
+  els.playbooksModal?.addEventListener('click', (e) => {
+    if (e.target === els.playbooksModal) closePlaybooksModal(true);
+  });
+  els.pbTemplatesList?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-launch-playbook]');
+    if (btn && btn.dataset.launchPlaybook) {
+      launchPlaybook(btn.dataset.launchPlaybook);
+    }
+  });
+  els.pbRunsList?.addEventListener('click', (e) => {
+    const cancelBtn = e.target.closest('[data-cancel-playbook]');
+    if (cancelBtn && cancelBtn.dataset.cancelPlaybook) {
+      cancelPlaybookRun(cancelBtn.dataset.cancelPlaybook);
+      return;
+    }
+    const selBtn = e.target.closest('[data-select-agent]');
+    if (selBtn && selBtn.dataset.selectAgent) {
+      const aid = selBtn.dataset.selectAgent;
+      closePlaybooksModal(false);
+      if (state.viewMode === 'fleet') setViewMode('3d');
+      selectAndFocus(aid, { openDrawer: true });
+      setInspectorTab('log');
+    }
+  });
   els.closeSpawnModal?.addEventListener('click', () => closeSpawnModal(true));
   els.spawnModal?.addEventListener('click', (e) => {
     if (e.target === els.spawnModal) closeSpawnModal(true);
@@ -5539,6 +6424,21 @@ function bindUI() {
     const mergeBtn = e.target.closest('[data-run-merge]');
     if (mergeBtn && mergeBtn.dataset.runMerge) {
       runLifecycleAction(mergeBtn.dataset.runMerge, 'merge');
+      return;
+    }
+    const prBtn = e.target.closest('[data-run-pr]');
+    if (prBtn && prBtn.dataset.runPr) {
+      createRunPR(prBtn.dataset.runPr);
+      return;
+    }
+    const ciBtn = e.target.closest('[data-run-ci]');
+    if (ciBtn && ciBtn.dataset.runCi) {
+      checkRunCI(ciBtn.dataset.runCi);
+      return;
+    }
+    const fixCiBtn = e.target.closest('[data-run-fix-ci]');
+    if (fixCiBtn && fixCiBtn.dataset.runFixCi) {
+      fixRunCI(fixCiBtn.dataset.runFixCi);
       return;
     }
     const cleanBtn = e.target.closest('[data-run-cleanup]');
@@ -5712,6 +6612,21 @@ function bindUI() {
       runLifecycleAction(mergeBtn.dataset.runMerge, 'merge');
       return;
     }
+    const prBtn = e.target.closest('[data-run-pr]');
+    if (prBtn && prBtn.dataset.runPr) {
+      createRunPR(prBtn.dataset.runPr);
+      return;
+    }
+    const ciBtn = e.target.closest('[data-run-ci]');
+    if (ciBtn && ciBtn.dataset.runCi) {
+      checkRunCI(ciBtn.dataset.runCi);
+      return;
+    }
+    const fixCiBtn = e.target.closest('[data-run-fix-ci]');
+    if (fixCiBtn && fixCiBtn.dataset.runFixCi) {
+      fixRunCI(fixCiBtn.dataset.runFixCi);
+      return;
+    }
     const cleanBtn = e.target.closest('[data-run-cleanup]');
     if (cleanBtn && cleanBtn.dataset.runCleanup) {
       runLifecycleAction(cleanBtn.dataset.runCleanup, 'cleanup');
@@ -5862,7 +6777,18 @@ function bindUI() {
       if (state.diffModalOpen || (els.diffModal && !els.diffModal.classList.contains('hidden'))) closeDiffModal();
       if (state.opsModalOpen || (els.opsModal && !els.opsModal.classList.contains('hidden'))) closeOpsModal();
       if (state.spawnModalOpen || (els.spawnModal && !els.spawnModal.classList.contains('hidden'))) closeSpawnModal(false);
+      if (state.playbooksModalOpen || (els.playbooksModal && !els.playbooksModal.classList.contains('hidden'))) closePlaybooksModal(false);
       openCommandPalette(document.activeElement);
+      return;
+    }
+
+    if (state.playbooksModalOpen || (els.playbooksModal && !els.playbooksModal.classList.contains('hidden'))) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closePlaybooksModal(true);
+        return;
+      }
+      trapModalTab(e, els.playbooksModal);
       return;
     }
 
@@ -5969,6 +6895,7 @@ function bindUI() {
     else if (k === 'v') togglePovSelected();
     else if (k === 'l') toggleStudioTheme();
     else if (e.shiftKey && k === 'n') { e.preventDefault(); openSpawnModal(document.activeElement); }
+    else if (k === 'p') openPlaybooksModal(document.activeElement);
     else if (k === 'n') toggleLabelMode();
     else if (k === 'b') toggleBackdropMode();
     else if (k === 'd' || k === 't') toggleDirectorTour();

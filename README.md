@@ -74,7 +74,11 @@ agents-view install-hooks --approvals
 # 4. Optional: Run headless in the background with spend guardrails & session replay history
 agents-view --headless --budget 10.00 --history-file ~/.agents-view/history.jsonl
 
-# 5. Optional: Status-bar / menu-bar summary (SwiftBar, Waybar, SketchyBar, tmux)
+# 5. Optional: Share a redacted read-only livestream / team view
+agents-view --host 0.0.0.0 --share-token my-team-secret
+# Share http://<your-ip>:7788/?token=my-team-secret (home paths, PIDs & secrets auto-redacted; writes blocked)
+
+# 6. Optional: Status-bar / menu-bar summary (SwiftBar, Waybar, SketchyBar, tmux)
 agents-view status
 ./contrib/menubar-status.sh --waybar     # or --swiftbar
 ```
@@ -100,8 +104,12 @@ Open **http://127.0.0.1:7788** in any browser.
 
 - **100-Agent Spatial Fleet Matrix (`G` / `Tab`) & Architectural Floorplan Mini-Map:** Toggle to a full-bleed swarm grid grouping 100+ parallel agents into **Lead → Subagent Squad Cards** with a pinned **Attention Bar**, or stay in 3D using the auto-appearing **100-Agent Floorplan Mini-Map** (click any bay to fly there), **state-reactive desk monitors**, and **semantic action whisper chips** (`Edit store.go`, `go test ✓`, `Needs review`).
 
-### Interactive Mission Control & Worktree Orchestration
-- **Worktree-Isolated Agent Spawner (`Shift+N` / `+ Spawn`):** Launch Claude Code, Codex CLI, Gemini CLI, Aider, OpenCode, or custom shell commands directly from Agents View in an automatically provisioned isolated `git worktree` (`av/<branch>`), complete with an embedded **Live Terminal** (streaming stdout/stderr + interactive stdin), **Merge Branch**, and **Clean Worktree** lifecycle controls.
+### Interactive Mission Control, Swarm Playbooks & Worktree Orchestration
+- **Swarm Playbooks — Multi-Agent DAG Orchestrator (`P`):** Launch curated 1-click parallel squads (**PR Review Squad**, **Parallel Refactor**) and sequential multi-agent pipelines (**Implement → Test → Review**, **Bug Hunt & Fix**) — or define custom playbooks in `.agents-view/playbooks.json` — with live DAG step cards, `{{goal}}` / `{{prev_output}}` piping, and 1-click cancellation.
+- **Worktree-Isolated Agent Spawner + POSIX PTY Terminal (`Shift+N` / `+ Spawn`):** Launch Claude Code, Codex CLI, Gemini CLI, Aider, OpenCode, or custom shell commands in automatically provisioned `git worktree` sandboxes (`av/<branch>`) with optional zero-dependency **POSIX PTY** allocation, **true ANSI color rendering**, interactive stdin, **Merge Branch**, and **Clean Worktree** controls.
+- **GitHub PR & CI Auto-Fix Loop:** Push a finished worktree branch and open a GitHub PR (`Create PR`) directly from the Inspector or Fleet Topology, check live GitHub Actions status (`CI`), and spawn a targeted **`Fix CI`** agent directly inside the existing worktree to repair failing checks.
+- **Event Automation Rules — IFTTT for Agents (`A` → Automation):** Configure persistent event-driven rules (`on_error`, `on_stuck_loop`, `on_waiting`, `on_budget`, `on_complete`, `on_conflict`) that fire **Slack/Discord webhooks**, run **local shell commands** (e.g. `go test ./...`), or log audit notifications with per-agent cooldowns.
+- **Shareable Read-Only Team / Livestream Mode (`--share-token` / `--read-only`):** Share a live view of your 3D Studio with teammates or on stream. Automatically redacts home directory paths (`/home/<user>/...` → `~/...`), PIDs, transcript paths, pending approvals, and secret tokens (`sk-...`, `ghp_...`, `Bearer ...`), shows a `READ-ONLY` badge, and blocks all mutating actions with `403 Forbidden`.
 - **Files & Worktree Topology View (Inside Fleet Matrix):** Toggle between **Swarms** and **Files & Topology** to see package-level overlaps *before* merge conflicts occur, hot files, and managed isolated worktrees.
 - **Actionable Cost & Efficiency Insights (`A`):** Automatic hints flagging low prompt-cache hit rates (`< 25%`), bloated context windows (`>= 75%` — suggest `/compact`), repeated failures, and shared-package overlap.
 - **PWA Standalone Desktop App:** Includes crisp SVG favicon and `manifest.json` — click **Install App** in Chrome, Arc, or Edge to run Agents View as a dedicated desktop window.
@@ -180,6 +188,9 @@ agents-view relay --to http://127.0.0.1:7788 --name devbox-1
 | `--budget` | `0` | Initial fleet spend alert cap in USD (`0` = disabled) |
 | `--history-file` | `""` | Optional JSONL file path for persistent session replay history |
 | `--ledger-file` | `~/.agents-view/spend-ledger.json` | Daily/7d/30d spend ledger JSON path (`none` to disable) |
+| `--rules-file` | `~/.agents-view/automation-rules.json` | Event automation rules JSON path (`none` to disable) |
+| `--share-token` | `""` | Optional secret token for redacted read-only sharing (`?token=<token>`) |
+| `--read-only` | `false` | Force redacted read-only viewer mode for all sessions |
 | `--poll` | `2` | Auto-discovery polling interval in seconds |
 | `--subagent-ttl` | `5m` | Idle TTL before archiving completed subagents |
 | `--watch` | `""` | Comma-separated extra home/session root directories to scan |
@@ -199,9 +210,10 @@ agents-view relay --to http://127.0.0.1:7788 --name devbox-1
 | **`1–9` / `R`** | Fly to room (`1` Overview · `2` Desks · `3` Vault · `4` Holo · `5` Lounge · `6` Pod Lab · `7/8` Garden · `9` Archive) |
 | **`G` / `Tab`** | Toggle **100-Agent Spatial Fleet Matrix** ↔ **3D Studio** |
 | **`⌘K` / `/`** | Quick Jump Command Palette (agents, files, rooms, Demo 9 / Swarm 100, actions) |
-| **`Shift+N`** | Open **`+ Spawn Agent`** modal (launch in isolated git worktree) |
+| **`Shift+N`** | Open **`+ Spawn Agent`** modal (launch in isolated git worktree + optional PTY) |
+| **`P`** | Open **Swarm Playbooks** modal (1-click multi-agent DAG squads & pipelines) |
 | **`I`** | Toggle detached slide-over **Telemetry Inspector** |
-| **`A`** | Open **Alerts, Guardrails, Cost Analytics & OTLP/Relay** |
+| **`A`** | Open **Alerts, Guardrails, Cost Analytics, Automation Rules & OTLP/Relay** |
 | **`Y`** | Toggle **Session Replay Timelapse Scrubber** |
 | **`L`** | Cycle mood (**Chalk Ivory** → **Warm Obsidian** → **Warm Espresso**) |
 | **`B` / `N`** | Toggle Studio/Campus backdrop (`B`) · Labels Auto/All (`N`) |
@@ -244,8 +256,11 @@ flowchart LR
 | `/api/events` | `GET / POST` | Read recent events or push webhook event (returns `conflict_warning` on collision) |
 | `/v1/traces` | `POST` | OpenTelemetry OTLP/HTTP JSON span ingestion |
 | `/api/relay` | `POST` | Multi-machine remote agent batch ingestion (`node`-tagged) |
-| `/api/spawn` | `POST` | Launch a coding agent in an isolated `git worktree` with live terminal capture |
-| `/api/runs` | `GET` | List managed spawned runs (`/api/runs/{id}/output\|input\|stop\|merge\|cleanup`) |
+| `/api/spawn` | `POST` | Launch a coding agent in an isolated `git worktree` (optional `use_pty: true`) |
+| `/api/runs` | `GET` | List managed runs (`/api/runs/{id}/output\|input\|stop\|merge\|cleanup\|pr\|ci\|fix-ci`) |
+| `/api/playbooks` | `GET` | List built-in and `.agents-view/playbooks.json` multi-agent DAG templates |
+| `/api/playbooks/launch` | `POST` | Launch a Swarm Playbook DAG execution (`/api/playbooks/runs`, `/runs/{id}/cancel`) |
+| `/api/automation/rules` | `GET / POST` | List or upsert IFTTT automation rules (`DELETE /api/automation/rules/{id}`, `GET /api/automation/events`) |
 | `/api/diff` | `GET` | Live local `git diff` (`?agent_id=...&file=...`) |
 | `/api/open-file` | `POST` | Open a workspace-confined file in Cursor, VS Code, Zed, or Sublime |
 | `/api/worktrees` | `GET` | Local git worktrees list (`?workspace=...`) |
