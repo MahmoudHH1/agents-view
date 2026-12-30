@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mahmoud/agents-view/internal/model"
+	"github.com/MahmoudHH1/agents-view/internal/model"
 )
 
 func waitForEvents(t *testing.T, eng *Engine, want int, timeout time.Duration) []RuleEvent {

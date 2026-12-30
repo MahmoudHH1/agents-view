@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mahmoud/agents-view/internal/model"
+	"github.com/MahmoudHH1/agents-view/internal/model"
 )
 
 func TestTailTranscriptClaudeCodeJSONL(t *testing.T) {
@@ -64,7 +64,7 @@ func TestTailTranscriptCodexCLIJSONL(t *testing.T) {
 		`{"timestamp":"2026-12-30T14:10:00Z","type":"event_msg","payload":{"type":"user_message","message":"Add spend digest endpoint"}}`,
 		`{"timestamp":"2026-12-30T14:10:01Z","type":"response_item","payload":{"type":"reasoning","summary":[{"text":"Inspecting store ledger API"}]}}`,
 		`{"timestamp":"2026-12-30T14:10:02Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"go test ./internal/store/...\"}"}}`,
-		`{"timestamp":"2026-12-30T14:10:03Z","type":"response_item","payload":{"type":"function_call_output","output":"ok  github.com/mahmoud/agents-view/internal/store","metadata":{"exit_code":0}}}`,
+		`{"timestamp":"2026-12-30T14:10:03Z","type":"response_item","payload":{"type":"function_call_output","output":"ok  github.com/MahmoudHH1/agents-view/internal/store","metadata":{"exit_code":0}}}`,
 		`{"timestamp":"2026-12-30T14:10:04Z","type":"response_item","payload":{"type":"local_shell_call","action":{"command":["git","status","-s"]}}}`,
 		`{"timestamp":"2026-12-30T14:10:05Z","type":"response_item","payload":{"type":"function_call_output","output":"Process exited with code 2\nFAIL","metadata":{"exit_code":2}}}`,
 		`{"timestamp":"2026-12-30T14:10:06Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Spend digest endpoint is wired and verified."}]}}`,

@@ -21,13 +21,13 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mahmoud/agents-view/internal/collector"
-	"github.com/mahmoud/agents-view/internal/control"
-	"github.com/mahmoud/agents-view/internal/hooks"
-	"github.com/mahmoud/agents-view/internal/model"
-	"github.com/mahmoud/agents-view/internal/server"
-	"github.com/mahmoud/agents-view/internal/store"
-	"github.com/mahmoud/agents-view/web"
+	"github.com/MahmoudHH1/agents-view/internal/collector"
+	"github.com/MahmoudHH1/agents-view/internal/control"
+	"github.com/MahmoudHH1/agents-view/internal/hooks"
+	"github.com/MahmoudHH1/agents-view/internal/model"
+	"github.com/MahmoudHH1/agents-view/internal/server"
+	"github.com/MahmoudHH1/agents-view/internal/store"
+	"github.com/MahmoudHH1/agents-view/web"
 )
 
 var version = "2.0.0"

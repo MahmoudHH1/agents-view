@@ -18,7 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/mahmoud/agents-view/internal/model"
+	"github.com/MahmoudHH1/agents-view/internal/model"
 )
 
 const (

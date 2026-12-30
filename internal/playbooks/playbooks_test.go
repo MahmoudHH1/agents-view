@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mahmoud/agents-view/internal/model"
-	"github.com/mahmoud/agents-view/internal/spawner"
+	"github.com/MahmoudHH1/agents-view/internal/model"
+	"github.com/MahmoudHH1/agents-view/internal/spawner"
 )
 
 // Compile-time verification that *spawner.Manager implements Runner.

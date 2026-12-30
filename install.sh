@@ -1,16 +1,16 @@
 #!/bin/sh
 # Agents View — One-line installer for Linux & macOS
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/mahmoud/agents-view/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/MahmoudHH1/agents-view/main/install.sh | sh
 #
 # Optional environment overrides:
-#   AGENTS_VIEW_REPO="mahmoud/agents-view"
+#   AGENTS_VIEW_REPO="MahmoudHH1/agents-view"
 #   AGENTS_VIEW_VERSION="v0.2.0"       # defaults to latest GitHub release
 #   AGENTS_VIEW_INSTALL_DIR="$HOME/.local/bin"
 
 set -eu
 
-REPO="${AGENTS_VIEW_REPO:-mahmoud/agents-view}"
+REPO="${AGENTS_VIEW_REPO:-MahmoudHH1/agents-view}"
 BINARY="agents-view"
 VERSION="${AGENTS_VIEW_VERSION:-}"
 

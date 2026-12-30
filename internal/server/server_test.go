@@ -16,14 +16,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mahmoud/agents-view/internal/automation"
-	"github.com/mahmoud/agents-view/internal/collector"
-	"github.com/mahmoud/agents-view/internal/control"
-	"github.com/mahmoud/agents-view/internal/model"
-	"github.com/mahmoud/agents-view/internal/playbooks"
-	"github.com/mahmoud/agents-view/internal/spawner"
-	"github.com/mahmoud/agents-view/internal/store"
-	"github.com/mahmoud/agents-view/web"
+	"github.com/MahmoudHH1/agents-view/internal/automation"
+	"github.com/MahmoudHH1/agents-view/internal/collector"
+	"github.com/MahmoudHH1/agents-view/internal/control"
+	"github.com/MahmoudHH1/agents-view/internal/model"
+	"github.com/MahmoudHH1/agents-view/internal/playbooks"
+	"github.com/MahmoudHH1/agents-view/internal/spawner"
+	"github.com/MahmoudHH1/agents-view/internal/store"
+	"github.com/MahmoudHH1/agents-view/web"
 )
 
 func TestServerEndpointsAndWebAssets(t *testing.T) {

@@ -1,3 +1,3 @@
-module github.com/mahmoud/agents-view
+module github.com/MahmoudHH1/agents-view
 
 go 1.22

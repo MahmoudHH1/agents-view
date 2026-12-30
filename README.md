@@ -6,16 +6,29 @@ Watch and control **Claude Code**, **OpenAI Codex CLI**, **Google Antigravity (`
 
 Packaged as a **single zero-dependency Go binary** (~8.7 MB) with Three.js and the full web UI embedded offline.
 
+[![Release](https://img.shields.io/badge/Release-v2.0.0-d97757.svg)](https://github.com/MahmoudHH1/agents-view/releases)
 [![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Three.js](https://img.shields.io/badge/3D%20Studio-Three.js%20GPU--Instanced-C75D3B.svg)](#3d-architectural-studio--100-agent-scaling)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-0%20External-4db896.svg)](go.mod)
 [![License: MIT](https://img.shields.io/badge/License-MIT-4db896.svg)](LICENSE)
 [![Privacy](https://img.shields.io/badge/Privacy-100%25%20Localhost-1c1a17.svg)](#privacy--security)
 
 <p align="center">
-  <img src="docs/studio-daylight.jpg" alt="Agents View — Chalk Ivory Architectural 3D Studio & Detached Telemetry Inspector" width="100%" />
+  <img src="docs/studio-daylight.jpg" alt="Agents View v2.0.0 — Chalk Ivory 6-Room Architectural 3D Studio & Live ANSI Telemetry Inspector" width="100%" />
+  <br />
+  <sub><em>Chalk Ivory 6-Room 3D Architectural Studio with live room annotations, mechanical robots + mini companions, panoramic courtyard garden, and Live ANSI Terminal + PR/CI Inspector.</em></sub>
 </p>
+
+<p align="center">
+  <img src="docs/mission-control-playbooks.jpg" alt="Agents View v2.0.0 — Warm Obsidian 100-Agent Spatial Fleet Matrix & Swarm Playbooks DAG Orchestrator" width="100%" />
+  <br />
+  <sub><em>Warm Obsidian Mission Control: 100-Agent Spatial Fleet Matrix (Swarms + Files & Topology), Swarm Playbooks Multi-Agent DAG Orchestrator, and GitHub PR / CI status.</em></sub>
+</p>
+
 <p align="center">
   <img src="docs/studio-obsidian.jpg" alt="Agents View — Warm Obsidian Multi-Room 3D Observatory" width="100%" />
+  <br />
+  <sub><em>Warm Obsidian 3D Observatory mood (press <code>L</code> to cycle Chalk Ivory → Warm Obsidian → Warm Espresso).</em></sub>
 </p>
 
 ---
@@ -27,19 +40,19 @@ Packaged as a **single zero-dependency Go binary** (~8.7 MB) with Three.js and t
 Downloads the prebuilt release binary for your OS/architecture and verifies its SHA-256 checksum:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mahmoud/agents-view/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/MahmoudHH1/agents-view/main/install.sh | sh
 ```
 
 ### Option 2: `go install` (Linux, macOS & Windows · Go 1.22+)
 
 ```bash
-go install github.com/mahmoud/agents-view/cmd/agents-view@latest
+go install github.com/MahmoudHH1/agents-view/cmd/agents-view@latest
 ```
 
 ### Option 3: Homebrew (macOS & Linux)
 
 ```bash
-brew install --build-from-source https://raw.githubusercontent.com/mahmoud/agents-view/main/Formula/agents-view.rb
+brew install --build-from-source https://raw.githubusercontent.com/MahmoudHH1/agents-view/main/Formula/agents-view.rb
 
 # Optional: run silently as a background login service
 brew services start agents-view
@@ -47,10 +60,10 @@ brew services start agents-view
 
 ### Option 4: Prebuilt Binaries & Build from Source
 
-Download prebuilt binaries for **Linux (`amd64`/`arm64`)**, **macOS (`amd64`/`arm64`)**, and **Windows (`amd64`)** from [GitHub Releases](https://github.com/mahmoud/agents-view/releases), or build locally:
+Download prebuilt binaries for **Linux (`amd64`/`arm64`)**, **macOS (`amd64`/`arm64`)**, and **Windows (`amd64`)** from [GitHub Releases](https://github.com/MahmoudHH1/agents-view/releases), or build locally:
 
 ```bash
-git clone https://github.com/mahmoud/agents-view.git
+git clone https://github.com/MahmoudHH1/agents-view.git
 cd agents-view
 make build
 ./bin/agents-view
@@ -227,22 +240,43 @@ agents-view relay --to http://127.0.0.1:7788 --name devbox-1
 
 ```mermaid
 flowchart LR
-    subgraph Local["Local Machine & Remote Relays (100% Localhost)"]
+    subgraph Local["Local Machine & Remote Relays (100% Localhost by Default)"]
         P["Process Scanner\n(ps / /proc / tasklist)"]
         L["Transcript Parsers\n(~/.claude, ~/.codex,\n~/.gemini, agy brain)"]
         H["Hooks, OTLP & Relay\n(/api/events, /v1/traces,\n/api/relay)"]
-        C["Mission Control\n(git diff, tmux focus,\nsafe SIGTERM)"]
 
-        S[("Thread-Safe State Store\nGuardrails · Loop Guard\nAnalytics · Replay Ring")]
-        UI["Embedded Web App\nGPU-Instanced 3D Studio\n+ 100-Agent Fleet Matrix"]
+        S[("Thread-Safe State Store\nGuardrails · Loop Guard\nAnalytics · Spend Ledger\nSession Replay Ring")]
+
+        SP["Worktree & PTY Spawner\n(git worktree · /dev/ptmx\nGitHub PR & CI Auto-Fix)"]
+        PB["Swarm Playbooks\n(Parallel Squads & DAG\nPipelines)"]
+        AU["Event Automation & Share\n(IFTTT Rules · Webhooks\nRead-Only Redactor)"]
+        C["Mission Control\n(git diff · Editor · Focus\nApprovals · Safe SIGTERM)"]
+
+        UI["Embedded Web App\nGPU-Instanced 3D Studio\n100-Agent Fleet Matrix\nANSI Terminal & Playbooks"]
     end
 
     P --> S
     L --> S
     H --> S
+    SP --> S
+    PB --> SP
+    S --> AU
     S -- "Coalesced SSE (/api/stream)" --> UI
-    UI -- "Diff / Focus / Nudge / Stop" --> C
+    UI -- "Launch / Cancel" --> PB
+    UI -- "Spawn / PTY / PR / Fix CI" --> SP
+    UI -- "Diff / Focus / Approve / Stop" --> C
+    UI -- "Rules / Redacted View" --> AU
 ```
+
+---
+
+## Release Plan & Roadmap
+
+| Milestone | Status | Highlights |
+| :--- | :---: | :--- |
+| **v1.0.0 — 3D Studio & Mission Control** | ✅ Shipped | 6-room orthographic GPU-instanced 3D Studio (Chalk Ivory / Warm Obsidian / Warm Espresso), collision-free A\* navigation, mechanical Lead + Companion subagents, 100-Agent Spatial Fleet Matrix, Files & Worktree Topology, Worktree Spawner, Live Transcripts, Interactive `PermissionRequest` Approvals, Live Git Diff + Editor open, Multi-Terminal Focus/Nudge/Stop, Guardrails + Auto-Stop + 30d Spend Ledger, Session Replay Timelapse, OTLP `/v1/traces`, SSH Relay, PWA, and Menu-Bar script |
+| **v2.0.0 — Autonomous Swarm Orchestration** | ✅ Shipped | **Swarm Playbooks** (Multi-Agent DAG parallel squads & pipelines), zero-dependency **POSIX PTY + True ANSI Color Terminal**, **GitHub PR & CI Auto-Fix Loop** (`Create PR`, `CI`, `Fix CI`), **Event Automation Rules** (IFTTT triggers → webhooks / commands / notifications), and **Shareable Read-Only Team / Livestream Mode** (`--share-token` / `--read-only` with automatic path & secret redaction) |
+| **v2.1+ — Planned Next** | 🗺️ Planned | Visual drag-and-drop Playbook DAG editor, macOS/BSD PTY support (`openpty`), multi-repo workspace switcher, custom cost-rate overrides for local/self-hosted models (Ollama / vLLM), and native GitLab MR / Linear issue connectors |
 
 ---
 
