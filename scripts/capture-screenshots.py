@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Capture 100% real, high-DPI screenshots directly from the live Agents View v2.0.0
+Capture 100% real, crisp screenshots directly from the live Agents View v2.0.0
 web application using Chrome/Chromium DevTools Protocol (CDP) — zero npm/pip deps!
 
 Usage:
@@ -31,6 +31,8 @@ DOCS = ROOT / "docs"
 PORT = 17788
 CDP_PORT = 19222
 BASE_URL = f"http://127.0.0.1:{PORT}"
+VIEWPORT_W = 1600
+VIEWPORT_H = 1000
 
 
 def find_browser() -> str | None:
@@ -56,7 +58,7 @@ def find_browser() -> str | None:
 
 
 class SimpleCDPClient:
-    """Minimal RFC-6455 localhost WebSocket client for Chrome DevTools Protocol."""
+    """RFC-6455 localhost WebSocket client for Chrome DevTools Protocol (handles fragmented frames)."""
 
     def __init__(self, ws_url: str) -> None:
         assert ws_url.startswith("ws://"), f"Unexpected WS URL: {ws_url}"
@@ -64,7 +66,7 @@ class SimpleCDPClient:
         host_port, path = rest.split("/", 1)
         path = "/" + path
         host, port_s = host_port.split(":")
-        self.sock = socket.create_connection((host, int(port_s)), timeout=30)
+        self.sock = socket.create_connection((host, int(port_s)), timeout=60)
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         req = (
             f"GET {path} HTTP/1.1\r\n"
@@ -93,7 +95,7 @@ class SimpleCDPClient:
 
     def _recv_exact(self, n: int) -> bytes:
         while len(self._buf) < n:
-            chunk = self.sock.recv(max(4096, n - len(self._buf)))
+            chunk = self.sock.recv(max(65536, n - len(self._buf)))
             if not chunk:
                 raise RuntimeError("WebSocket connection closed")
             self._buf += chunk
@@ -101,10 +103,9 @@ class SimpleCDPClient:
         self._buf = self._buf[n:]
         return out
 
-    def _send_text(self, text: str) -> None:
-        payload = text.encode("utf-8")
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
         mask = os.urandom(4)
-        header = bytearray([0x81])  # FIN + text
+        header = bytearray([0x80 | opcode])
         length = len(payload)
         if length < 126:
             header.append(0x80 | length)
@@ -118,8 +119,9 @@ class SimpleCDPClient:
         masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
         self.sock.sendall(bytes(header) + masked)
 
-    def _recv_frame(self) -> tuple[int, bytes]:
+    def _recv_frame(self) -> tuple[bool, int, bytes]:
         b1, b2 = self._recv_exact(2)
+        fin = bool(b1 & 0x80)
         opcode = b1 & 0x0F
         masked = bool(b2 & 0x80)
         length = b2 & 0x7F
@@ -131,24 +133,28 @@ class SimpleCDPClient:
         data = self._recv_exact(length)
         if masked:
             data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
-        return opcode, data
+        return fin, opcode, data
 
     def _recv_text(self) -> str:
-        chunks = []
+        chunks: list[bytes] = []
         while True:
-            opcode, data = self._recv_frame()
+            fin, opcode, data = self._recv_frame()
             if opcode == 0x8:  # close
                 raise RuntimeError("WebSocket closed by browser")
             if opcode == 0x9:  # ping -> pong
+                self._send_frame(0xA, data)
+                continue
+            if opcode == 0xA:  # pong
                 continue
             if opcode in (0x1, 0x0):
                 chunks.append(data)
-                return b"".join(chunks).decode("utf-8")
+                if fin:
+                    return b"".join(chunks).decode("utf-8")
 
     def call(self, method: str, params: dict | None = None) -> dict:
         self._msg_id += 1
         req_id = self._msg_id
-        self._send_text(json.dumps({"id": req_id, "method": method, "params": params or {}}))
+        self._send_frame(0x1, json.dumps({"id": req_id, "method": method, "params": params or {}}).encode("utf-8"))
         while True:
             msg = json.loads(self._recv_text())
             if msg.get("id") == req_id:
@@ -167,9 +173,11 @@ class SimpleCDPClient:
 
     def screenshot(self, dest: pathlib.Path) -> None:
         res = self.call("Page.captureScreenshot", {"format": "png", "fromSurface": True})
-        dest.write_bytes(base64.b64decode(res["data"]))
-        kb = dest.stat().st_size // 1024
-        print(f"  ✓ Saved real screenshot: {dest.relative_to(ROOT)} ({kb} KB)")
+        raw = base64.b64decode(res["data"])
+        if len(raw) < 10_000:
+            raise RuntimeError(f"Screenshot {dest.name} looks unexpectedly small ({len(raw)} bytes)")
+        dest.write_bytes(raw)
+        print(f"  ✓ Saved real screenshot: {dest.relative_to(ROOT)} ({len(raw) // 1024} KB)", flush=True)
 
     def close(self) -> None:
         try:
@@ -199,17 +207,41 @@ def post_json(url: str, payload: dict) -> None:
         resp.read()
 
 
-def wait_frames(cdp: SimpleCDPClient, count: int = 12) -> None:
+def wait_render(cdp: SimpleCDPClient, frames: int = 4, max_ms: int = 2500) -> None:
+    """Wait up to `frames` animation frames, bounded by `max_ms` so headless Chrome can never hang."""
     cdp.eval_js(
         f"""new Promise(resolve => {{
-            let n = {count};
+            const timer = setTimeout(() => resolve('timeout'), {max_ms});
+            let left = {frames};
             function step() {{
-                if (--n <= 0) resolve(true);
-                else requestAnimationFrame(step);
+                if (--left <= 0) {{
+                    clearTimeout(timer);
+                    resolve('raf');
+                }} else {{
+                    requestAnimationFrame(step);
+                }}
             }}
             requestAnimationFrame(step);
         }})"""
     )
+
+
+def wait_dashboard_ready(cdp: SimpleCDPClient, timeout: float = 20.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        ready = cdp.eval_js(
+            """(() => {
+                if (document.readyState !== 'complete') return false;
+                const c = document.getElementById('officeCanvas');
+                const kpi = document.getElementById('kpiActive');
+                const n = kpi ? parseInt(kpi.textContent || '0', 10) : 0;
+                return Boolean(c && c.width > 0 && n > 0);
+            })()"""
+        )
+        if ready:
+            return
+        time.sleep(0.35)
+    raise RuntimeError("Timed out waiting for Agents View canvas and demo agents to load")
 
 
 def main() -> int:
@@ -223,7 +255,7 @@ def main() -> int:
         return 1
 
     if not BIN.exists():
-        print("Building ./bin/agents-view...")
+        print("Building ./bin/agents-view...", flush=True)
         subprocess.run(["make", "build"], cwd=ROOT, check=True)
 
     DOCS.mkdir(parents=True, exist_ok=True)
@@ -232,7 +264,7 @@ def main() -> int:
     chrome_proc = None
 
     try:
-        print(f"Starting Agents View v2.0.0 demo server on {BASE_URL} ...")
+        print(f"Starting Agents View v2.0.0 demo server on {BASE_URL} ...", flush=True)
         server_proc = subprocess.Popen(
             [
                 str(BIN),
@@ -254,29 +286,30 @@ def main() -> int:
         )
         wait_http_ok(f"{BASE_URL}/api/health")
 
-        print(f"Launching headless browser ({browser}) ...")
-        chrome_proc = subprocess.Popen(
-            [
-                browser,
-                "--headless=new",
-                f"--remote-debugging-port={CDP_PORT}",
-                f"--user-data-dir={profile_dir}",
-                "--window-size=1440,900",
-                "--force-device-scale-factor=2",
-                "--hide-scrollbars",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-background-networking",
-                "--enable-webgl",
-                "--ignore-gpu-blocklist",
-                "--use-gl=angle",
-                "--use-angle=swiftshader",
-                "--enable-unsafe-swiftshader",
-                "about:blank",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        chrome_args = [
+            browser,
+            "--headless=new",
+            f"--remote-debugging-port={CDP_PORT}",
+            f"--user-data-dir={profile_dir}",
+            f"--window-size={VIEWPORT_W},{VIEWPORT_H}",
+            "--hide-scrollbars",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--enable-webgl",
+            "--ignore-gpu-blocklist",
+        ]
+        # Only fall back to software SwiftShader when explicitly requested or when no display/GPU is present.
+        if os.environ.get("AV_SWIFTSHADER") == "1" or (
+            sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY")
+        ):
+            chrome_args.extend(["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"])
+        chrome_args.append("about:blank")
+
+        print(f"Launching headless browser ({browser}) ...", flush=True)
+        chrome_proc = subprocess.Popen(chrome_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait_http_ok(f"http://127.0.0.1:{CDP_PORT}/json/list")
 
         with urllib.request.urlopen(f"http://127.0.0.1:{CDP_PORT}/json/list", timeout=5) as resp:
@@ -291,26 +324,27 @@ def main() -> int:
             cdp.call("Runtime.enable")
             cdp.call(
                 "Emulation.setDeviceMetricsOverride",
-                {"width": 1440, "height": 900, "deviceScaleFactor": 2, "mobile": False},
+                {"width": VIEWPORT_W, "height": VIEWPORT_H, "deviceScaleFactor": 1, "mobile": False},
             )
 
-            print("Navigating to live Agents View dashboard ...")
+            print("Navigating to live Agents View dashboard ...", flush=True)
             cdp.call("Page.navigate", {"url": BASE_URL})
-            time.sleep(2.5)
-            wait_frames(cdp, 25)
+            wait_dashboard_ready(cdp, timeout=25.0)
+            time.sleep(1.2)
+            wait_render(cdp, frames=5, max_ms=2500)
 
-            # Dismiss onboarding toast if still visible & ensure Chalk Ivory daylight theme
+            # Dismiss onboarding toast & ensure Chalk Ivory daylight theme
             cdp.eval_js(
                 """(() => {
                     const t = document.getElementById('cameraToast');
-                    if (t) t.style.opacity = '0';
+                    if (t) t.style.display = 'none';
                     const dayBtn = document.querySelector('#moodSwitcher button[data-mood="day"]');
                     if (dayBtn) dayBtn.click();
                     return true;
                 })()"""
             )
-            time.sleep(0.8)
-            wait_frames(cdp, 15)
+            time.sleep(0.7)
+            wait_render(cdp, frames=4, max_ms=2000)
 
             # 1. Chalk Ivory 6-Room 3D Studio + Detached Telemetry Inspector open on an active Lead
             cdp.eval_js(
@@ -332,8 +366,8 @@ def main() -> int:
                     return true;
                 })()"""
             )
-            time.sleep(1.0)
-            wait_frames(cdp, 15)
+            time.sleep(0.9)
+            wait_render(cdp, frames=4, max_ms=2000)
             cdp.screenshot(DOCS / "studio-daylight.png")
 
             # 2. Warm Obsidian 3D Studio (full-bleed 6-room cutaway)
@@ -347,7 +381,7 @@ def main() -> int:
                 })()"""
             )
             time.sleep(1.0)
-            wait_frames(cdp, 20)
+            wait_render(cdp, frames=4, max_ms=2500)
             cdp.screenshot(DOCS / "studio-obsidian.png")
 
             # 3. 100-Agent Spatial Fleet Matrix (Warm Obsidian)
@@ -361,7 +395,7 @@ def main() -> int:
                 })()"""
             )
             time.sleep(1.0)
-            wait_frames(cdp, 10)
+            wait_render(cdp, frames=3, max_ms=1500)
             cdp.screenshot(DOCS / "fleet-matrix-100.png")
 
             # 4. Files & Worktree Topology View (100-Agent Overlap Map)
@@ -373,7 +407,7 @@ def main() -> int:
                 })()"""
             )
             time.sleep(0.8)
-            wait_frames(cdp, 8)
+            wait_render(cdp, frames=3, max_ms=1500)
             cdp.screenshot(DOCS / "files-topology.png")
 
             # 5. Swarm Playbooks Multi-Agent DAG Modal
@@ -387,7 +421,7 @@ def main() -> int:
                 })()"""
             )
             time.sleep(0.8)
-            wait_frames(cdp, 8)
+            wait_render(cdp, frames=3, max_ms=1500)
             cdp.screenshot(DOCS / "playbooks-dag.png")
 
             # 6. Ops, Spend Analytics & Event Automation Rules Modal
@@ -409,10 +443,10 @@ def main() -> int:
                 })()"""
             )
             time.sleep(0.8)
-            wait_frames(cdp, 8)
+            wait_render(cdp, frames=3, max_ms=1500)
             cdp.screenshot(DOCS / "automation-analytics.png")
 
-            print("\nAll 6 real screenshots captured in docs/!")
+            print("\nAll 6 real screenshots captured in docs/!", flush=True)
             return 0
         finally:
             cdp.close()
