@@ -1,0 +1,17 @@
+{
+  "name": "Agents View",
+  "short_name": "Agents View",
+  "description": "Local 3D Architectural Studio & 100-Agent Mission Control for coding agents",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#EAE6DF",
+  "theme_color": "#EAE6DF",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

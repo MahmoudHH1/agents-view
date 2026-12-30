@@ -1,0 +1,14 @@
+# Build outputs
+/bin/
+/dist/
+/agents-view
+/agents-view.exe
+*.out
+coverage.txt
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
