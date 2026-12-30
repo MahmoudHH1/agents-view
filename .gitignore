@@ -6,9 +6,11 @@
 *.out
 coverage.txt
 
-# OS / Editor
+# OS / Editor / Python
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
 *.swp
+__pycache__/
+*.pyc

@@ -3,7 +3,10 @@ PKG := ./cmd/agents-view
 VERSION ?= 2.0.0
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: build run demo test vet clean release
+.PHONY: build run demo test vet screenshots clean release
+
+screenshots: build
+	python3 scripts/capture-screenshots.py
 
 build:
 	@mkdir -p bin
